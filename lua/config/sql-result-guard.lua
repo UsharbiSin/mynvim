@@ -64,6 +64,8 @@ end
 
 local function operation(callback, args, options)
   if not installed then return callback(unpack(args, 1, args.n)) end
+  local runner = package.loaded["config.sql-runner"]
+  if runner and runner.cancel_pending then runner.cancel_pending() end
   options = options or {}
   local view = require("dadbod-grip.view")
   local bufnr, win = target(view, options.bufnr, options.opts)
@@ -76,6 +78,7 @@ local function operation(callback, args, options)
     handoff = options.handoff, refresh_handoff = options.refresh_handoff,
     session = session,
     before = snapshot(session),
+    prefetched = options.prefetched,
   }
   if foreground and not foreground.finished then
     cancel_operation(foreground, "新查询已取代本次查询；已丢弃旧查询结果")
@@ -113,7 +116,7 @@ local function operation(callback, args, options)
   end
 
   -- token 可能与当前结果同寿命；释放旧结果/会话引用，避免串起查询历史。
-  op.before, op.session, op.handoff = nil, nil, nil
+  op.before, op.session, op.handoff, op.prefetched, op.query_timing = nil, nil, nil, nil, nil
   local guard_error = op.cancelled or (not result[1] and message(result[2]))
     or (result[2] == false and message(result[3]))
   if guard_error then
@@ -129,9 +132,13 @@ local function operation(callback, args, options)
 end
 
 -- sql-runner 的完整查询作用域，也覆盖 SHOW PROCESSLIST 的独立结果路径。
-function M.exact_query(callback, sql, url, opts)
+function M.exact_query(callback, sql, url, opts, prefetched)
+  if prefetched and not installed then
+    return false, "SQL 结果保护尚未安装，无法交接后台结果；未重新执行 SQL"
+  end
   return operation(callback, pack(sql, url, opts), {
     return_error = true, opts = opts, handoff = { sql = sql, url = url },
+    prefetched = prefetched and { sql = sql:gsub(";%s*$", ""), url = url, result = prefetched },
   })
 end
 
@@ -145,7 +152,16 @@ function M.wrap_refresh(bufnr, name, callback)
   end
 end
 
+function M.cancel_active()
+  return cancel_operation(foreground, "新查询已取代本次查询；已丢弃旧查询结果")
+end
+
 function M.cancel()
+  local runner = package.loaded["config.sql-runner"]
+  if runner and runner.cancel_pending and runner.cancel_pending() then
+    vim.notify("SQL 查询已取消；已保留原结果", vim.log.levels.INFO)
+    return true
+  end
   local cancelled = cancel_operation(foreground)
   if not cancelled then
     vim.notify("当前没有正在接收的 SQL 结果", vim.log.levels.INFO)
@@ -207,12 +223,14 @@ function M.install(opts)
   local data = require("dadbod-grip.data")
   local view = require("dadbod-grip.view")
   local importer = require("dadbod-grip.importer")
+  local history = require("dadbod-grip.history")
   local stream = require("config.sql-result-stream")
   assert(type(mysql.query) == "function" and type(adapters.run_cmd) == "function"
     and type(db.query) == "function" and type(data.new) == "function"
     and type(view.open) == "function" and type(view.render) == "function"
     and type(view.apply_edit) == "function" and type(view.set_callbacks) == "function"
-    and type(importer.parse) == "function" and type(grip.do_import) == "function",
+    and type(importer.parse) == "function" and type(grip.do_import) == "function"
+    and type(history.record) == "function",
     "Dadbod Grip 结果接口已变化，请更新结果保护兼容层")
 
   local original_run, original_mysql, original_query = adapters.run_cmd, mysql.query, db.query
@@ -261,7 +279,18 @@ function M.install(opts)
   db.query = function(...)
     local owner = current
     check_live(owner)
-    local result, query_err = original_query(...)
+    local result, query_err
+    if owner and owner.prefetched and type((...)) == "string" then
+      local sql, url = ...
+      local cached = owner.prefetched
+      if sql ~= cached.sql or url ~= cached.url then
+        abort("后台结果与待显示查询不匹配；未重新执行 SQL")
+      end
+      owner.query_timing = { sql = sql, url = url, elapsed_ms = cached.result.elapsed_ms }
+      result, owner.prefetched = cached.result, nil
+    else
+      result, query_err = original_query(...)
+    end
     check_live(owner)
     if not result then
       if owner then owner.failure = query_err or "查询失败" end
@@ -274,6 +303,17 @@ function M.install(opts)
     end
     if owner then result_owner[result] = owner end
     return result, query_err
+  end
+
+  -- 上游仅计量发布时的 db.query；后台结果交接不应把历史耗时记成 0ms。
+  local original_record = history.record
+  history.record = function(entry)
+    local timing = current and current.query_timing
+    if timing and entry.type == "query" and entry.sql == timing.sql and entry.url == timing.url then
+      check_live(current)
+      entry = vim.tbl_extend("force", {}, entry, { elapsed_ms = timing.elapsed_ms })
+    end
+    return original_record(entry)
   end
 
   grip.open = function(arg, url, open_opts)

@@ -222,6 +222,10 @@ end
 -- handle.cancel() 可在 on_start 中调用；此时不会创建子进程。
 -- sys_opts 由现有凭据边界提供，env/clear_env/stdin 原样传给 vim.system。
 function M.start(args, timeout_ms, sys_opts, context, callback)
+  local started_at = vim.uv.hrtime()
+  local function elapsed_ms()
+    return math.max(0, math.floor((vim.uv.hrtime() - started_at) / 1e6))
+  end
   context = context or {}
   callback = callback or function() end
   local collector, config_err = M.new_collector(context.budget, context.format)
@@ -239,6 +243,27 @@ function M.start(args, timeout_ms, sys_opts, context, callback)
   local finish, stop
 
   function handle.is_done() return state.done end
+
+  -- 只公开本次请求的相对耗时，不携带 SQL、argv、环境或凭据。
+  -- process_exit_ms 是 vim.system 交付退出回调的时刻（已等待输出管道 EOF），
+  -- 不能把它解释为服务端执行时间。未观察到的阶段保持 nil。
+  function handle.get_timings()
+    return {
+      first_byte_ms = state.first_byte_ms,
+      stdout_eof_ms = state.stdout_eof_ms,
+      process_exit_ms = state.process_exit_ms,
+      elapsed_ms = state.completed_ms or elapsed_ms(),
+    }
+  end
+
+  local function timeout_failure()
+    local stats = collector and collector.stats or { rows = 0, bytes = 0 }
+    local progress = stats.bytes > 0
+      and ("已收到 %d 行、%d 字节"):format(stats.rows, stats.bytes)
+      or "尚未收到结果"
+    return failure("timeout", ("查询超时，已停止本地结果读取（已等待 %.3f 秒；%s）")
+      :format(elapsed_ms() / 1000, progress))
+  end
 
   local function stderr_text()
     local value = table.concat(state.stderr_chunks)
@@ -295,7 +320,7 @@ function M.start(args, timeout_ms, sys_opts, context, callback)
 
   function handle.cancel(reason)
     local why = reason == "timeout"
-      and failure("timeout", "查询超时，已停止本地结果读取")
+      and timeout_failure()
       or failure("cancelled", "查询已取消，已停止本地结果读取")
     return stop(why)
   end
@@ -311,7 +336,9 @@ function M.start(args, timeout_ms, sys_opts, context, callback)
         stdout = value
       end
     end
+    state.completed_ms = elapsed_ms()
     local report = copy(state.failure or { kind = "exit" })
+    for name, value in pairs(handle.get_timings()) do report[name] = value end
     report.stats = collector and copy(collector.stats)
       or { rows = 0, columns = 0, cells = 0, bytes = 0 }
     report.signal = result and result.signal or 0
@@ -370,12 +397,17 @@ function M.start(args, timeout_ms, sys_opts, context, callback)
   -- vim.system 的 detach 会新建进程组；不调用 unref，仍等待并清理本次进程。
   if own_group then options.detach = true end
   options.stdout = function(err, chunk)
-    if state.done or state.stopping then return end
+    if state.done then return end
+    if not err and chunk == nil and state.stdout_eof_ms == nil then
+      state.stdout_eof_ms = elapsed_ms()
+    end
+    if state.stopping then return end
     if err then
       stop(failure("read", "读取数据库客户端输出失败"))
       return
     end
-    if chunk then
+    if chunk and chunk ~= "" then
+      if state.first_byte_ms == nil then state.first_byte_ms = elapsed_ms() end
       local ok = collector:feed(chunk)
       if not ok then stop(collector.failure) end
     end
@@ -397,6 +429,7 @@ function M.start(args, timeout_ms, sys_opts, context, callback)
 
   state.spawning = true
   local ok, process = pcall(vim.system, M.prepare_args(args, context.format), options, function(result)
+    if not state.done then state.process_exit_ms = elapsed_ms() end
     finish(result)
   end)
   state.spawning = false
@@ -419,7 +452,7 @@ function M.start(args, timeout_ms, sys_opts, context, callback)
     terminate()
   else
     arm("timeout_timer", timeout, function()
-      stop(failure("timeout", "查询超时，已停止本地结果读取"))
+      stop(timeout_failure())
     end)
   end
   return handle
@@ -446,10 +479,10 @@ function M.run(args, timeout_ms, sys_opts, context)
   -- 连续 Ctrl-C 可中断清理等待；私有停止定时器仍继续，迟到数据不再交付。
   accepting = false
   handle.cancel()
-  return "", "[SQL_RESULT_GUARD] 结果接收已停止，客户端退出尚未确认", 130, {
-    kind = "cancelled", stats = { rows = 0, columns = 0, cells = 0, bytes = 0 },
-    exit_unconfirmed = true, code = 130,
-  }
+  local report = handle.get_timings()
+  report.kind, report.code, report.exit_unconfirmed = "cancelled", 130, true
+  report.stats = { rows = 0, columns = 0, cells = 0, bytes = 0 }
+  return "", "[SQL_RESULT_GUARD] 结果接收已停止，客户端退出尚未确认", 130, report
 end
 
 return M

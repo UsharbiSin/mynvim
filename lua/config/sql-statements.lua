@@ -47,4 +47,48 @@ function M.is_processlist(sql)
     or (#tokens == 3 and tokens[1] == "SHOW" and tokens[2] == "FULL" and tokens[3] == "PROCESSLIST")
 end
 
+-- 只把单条 MySQL 查询交给异步通道。字符串/注释内的分号不是语句边界。
+-- 与适配器的 ANSI_QUOTES,NO_BACKSLASH_ESCAPES 会话语义一致。
+function M.is_single_mysql_query(sql)
+  if type(sql) ~= "string" or sql:find("%z") then return false end
+  local first = sql:match("^%s*(%a+)")
+  if not first or (first:upper() ~= "SELECT" and first:upper() ~= "WITH") then return false end
+  local pos, ended = 1, false
+  while pos <= #sql do
+    local c, pair = sql:sub(pos, pos), sql:sub(pos, pos + 1)
+    if c:match("%s") then
+      pos = pos + 1
+    elseif c == "#" or (pair == "--" and sql:sub(pos + 2, pos + 2):match("[%s%c]")) then
+      local newline = sql:find("\n", pos + 1, true)
+      local carriage_return = sql:find("\r", pos + 1, true)
+      if carriage_return and (not newline or carriage_return < newline - 1) then return false end
+      pos = (newline or #sql) + 1
+    elseif pair == "/*" then
+      if sql:sub(pos + 2, pos + 2) == "!" or sql:sub(pos + 2, pos + 3):upper() == "M!" then return false end
+      local close = sql:find("*/", pos + 2, true)
+      local nested = sql:find("/*", pos + 2, true)
+      if not close or (nested and nested < close) then return false end
+      pos = close + 2
+    elseif ended or c == "\\" then
+      -- mysql 客户端的 \g/\G 等命令也能提交语句，不能视为普通 SQL 字符。
+      return false
+    elseif c == "'" or c == '"' or c == string.char(96) then
+      local quote, closed = c, false
+      pos = pos + 1
+      while pos <= #sql do
+        if sql:sub(pos, pos) == quote then
+          if sql:sub(pos + 1, pos + 1) == quote then pos = pos + 2
+          else pos, closed = pos + 1, true; break end
+        else pos = pos + 1 end
+      end
+      if not closed then return false end
+    elseif c == ";" then
+      ended, pos = true, pos + 1
+    else
+      pos = pos + 1
+    end
+  end
+  return true
+end
+
 return M

@@ -12,6 +12,20 @@ end
 local function equal(actual, expected, message)
   check(vim.deep_equal(actual, expected), message or "unexpected value")
 end
+local function check_timings(report)
+  check(type(report.elapsed_ms) == "number" and report.elapsed_ms >= 0
+    and report.elapsed_ms == math.floor(report.elapsed_ms), "elapsed time must be relative milliseconds")
+  local previous = 0
+  for _, field in ipairs({ "first_byte_ms", "stdout_eof_ms", "process_exit_ms" }) do
+    local value = report[field]
+    if value ~= nil then
+      check(type(value) == "number" and value == math.floor(value)
+        and value >= previous and value <= report.elapsed_ms, field .. " is outside the request timeline")
+      previous = value
+    end
+  end
+end
+
 local function collector(limits, format)
   local value, err = stream.new_collector(limits, format)
   return assert(value, err)
@@ -151,6 +165,34 @@ local ok, err = xpcall(function()
   equal(stdout, "quick\tstdin_ok\tenv_ok\n1\t1\t1\n")
   equal(options, options_copy, "process options or env were mutated")
   equal(report.stats.rows, 1)
+  check_timings(report)
+  check(report.first_byte_ms ~= nil and report.stdout_eof_ms ~= nil and report.process_exit_ms ~= nil,
+    "successful subprocess did not report all observed stages")
+
+  -- Delayed synthetic output separates waiting for the first byte from draining/exit.
+  local timed_finishes = 0
+  stdout, stderr, code, report = stream.run({ python, "-c", [[
+import sys, time
+time.sleep(0.04)
+sys.stdout.write("header\nvalue\n")
+sys.stdout.flush()
+time.sleep(0.04)
+]] }, 2000, {}, { on_finish = function() timed_finishes = timed_finishes + 1 end })
+  equal(code, 0, stderr)
+  equal(stdout, "header\nvalue\n")
+  check_timings(report)
+  check(report.first_byte_ms >= 20, "first-byte timer omitted the initial wait")
+  check(report.stdout_eof_ms - report.first_byte_ms >= 20, "EOF timer omitted the post-output wait")
+  equal(timed_finishes, 1, "successful request completed more than once")
+
+  -- EOF without any stdout is not a first byte, even when the process succeeds.
+  stdout, stderr, code, report = stream.run({ python, "-c", "pass" }, 2000, {})
+  equal(code, 0, stderr)
+  equal(stdout, "")
+  check_timings(report)
+  equal(report.first_byte_ms, nil, "empty stdout invented a first-byte time")
+  check(report.stdout_eof_ms ~= nil and report.process_exit_ms ~= nil, "empty subprocess lost EOF/exit times")
+  equal(report.stats.bytes, 0)
 
   stdout, stderr, code = stream.run({ fixture, "unicode" }, 2000, {})
   equal(code, 0, stderr)
@@ -165,6 +207,7 @@ local ok, err = xpcall(function()
   equal(report.metric, "rows")
   check(report.stats.rows > 3 and gone(active.pid), "overflow client still running")
   check(context.cancel == nil and active.is_done(), "completed context was not cleaned")
+  check_timings(report)
 
   stdout, stderr, code, report = stream.run({ fixture, "bytes" }, 2000, {}, {
     format = "bytes", budget = { max_bytes = 4096 }, kill_grace_ms = 30, exit_grace_ms = 300,
@@ -185,6 +228,8 @@ local ok, err = xpcall(function()
   equal(code, 7)
   equal(stdout, "", "failed process exposed partial stdout")
   equal(stderr, "fixture failure")
+  check_timings(report)
+  check(report.first_byte_ms ~= nil and report.process_exit_ms ~= nil, "failed process lost observed times")
 
   local finished = 0
   context = { kill_grace_ms = 30, exit_grace_ms = 300,
@@ -198,7 +243,27 @@ local ok, err = xpcall(function()
   check((vim.uv.hrtime() - started) / 1e6 < 1200, "timeout did not bound waiting")
   check(gone(active.pid) and report.signal == 9, "SIGTERM-ignoring client was not killed")
   equal(finished, 1)
+  check_timings(report)
+  check(report.first_byte_ms ~= nil and report.process_exit_ms ~= nil, "timeout lost observed output/exit")
+  check(report.elapsed_ms >= 100, "timeout timeline omitted the wait")
+  check(stderr:find("查询超时，已停止本地结果读取", 1, true)
+    and stderr:find("已等待", 1, true) and stderr:find("已收到 0 行、6 字节", 1, true),
+    "timeout must distinguish received output from waiting for the first byte")
   check(not active.cancel(), "cancel after completion must be harmless")
+  local frozen_timings = active.get_timings()
+
+  local silent_finishes = 0
+  stdout, stderr, code, report = stream.run({ python, "-c", "import time; time.sleep(10)" }, 120, {}, {
+    on_finish = function() silent_finishes = silent_finishes + 1 end,
+  })
+  equal(code, 124, stderr)
+  equal(stdout, "")
+  check_timings(report)
+  equal(report.first_byte_ms, nil, "silent timeout invented a first-byte time")
+  check(report.elapsed_ms >= 100 and report.process_exit_ms ~= nil, "silent timeout lost waiting/exit time")
+  check(stderr:find("尚未收到结果", 1, true) ~= nil, "silent timeout did not identify the empty receive phase")
+  equal(silent_finishes, 1)
+  equal(active.get_timings(), frozen_timings, "completed timings kept increasing")
 
   context = { kill_grace_ms = 30, exit_grace_ms = 300,
     on_start = function(handle)
@@ -210,12 +275,16 @@ local ok, err = xpcall(function()
   equal(code, 130, stderr)
   equal(stdout, "")
   check(gone(active.pid) and context.cancel == nil, "cancel did not release client/context")
+  check_timings(report)
 
-  stdout, stderr, code = stream.run({ fixture, "marker", marker }, 2000, {}, {
+  stdout, stderr, code, report = stream.run({ fixture, "marker", marker }, 2000, {}, {
     on_start = function(handle) handle.cancel() end,
   })
   equal(code, 130)
   check(vim.fn.filereadable(marker) == 0, "on_start cancellation still spawned the client")
+  check_timings(report)
+  check(report.first_byte_ms == nil and report.stdout_eof_ms == nil and report.process_exit_ms == nil,
+    "pre-spawn cancellation invented subprocess events")
 
   stdout, stderr, code, report = stream.run({ tmp .. "/missing-secret-fixture-token" }, 500, {
     env = { SQL_STREAM_TEST_VALUE = "private-fixture-token" },
@@ -223,6 +292,8 @@ local ok, err = xpcall(function()
   equal(code, 1)
   equal(report.kind, "spawn")
   check(not stderr:find("fixture%-token") and not stderr:find("secret"), "spawn error leaked argv/env")
+  check_timings(report)
+  equal(report.process_exit_ms, nil, "spawn failure invented a process exit")
 
   -- A shell import can leave a producer holding stdout after the shell exits.
   -- Only this synthetic child's unique fixture argv may be cleaned up on failure.
@@ -271,6 +342,10 @@ local ok, err = xpcall(function()
     equal(result_code, 130)
     check(meta.exit_unconfirmed, "missing exit callback wasn't reported")
   end)
+  captured.stdout(nil, "")
+  equal(fake.get_timings().first_byte_ms, nil, "empty callback was treated as a first byte")
+  captured.stdout(nil, nil)
+  check(fake.get_timings().stdout_eof_ms ~= nil, "nil output callback was not recorded as EOF")
   check(fake.cancel(), "first cancellation failed")
   check(not fake.cancel(), "cancellation was not idempotent")
   captured.stdout(nil, string.rep("late", 100))
@@ -281,6 +356,10 @@ local ok, err = xpcall(function()
   equal(calls, 1, "late exit callback delivered twice")
   equal(kills, { "sigterm", "sigkill" })
   equal(fake.report.stats.bytes, 0, "output after cancellation accumulated")
+  check_timings(fake.report)
+  equal(fake.report.first_byte_ms, nil, "ignored late output changed first-byte timing")
+  equal(fake.report.process_exit_ms, nil, "unconfirmed cleanup invented an exit timestamp")
+  equal(fake.get_timings().process_exit_ms, nil, "late exit mutated the finished timeline")
   check(fake_context.cancel == nil)
   vim.system = original_system
 
@@ -299,9 +378,10 @@ local ok, err = xpcall(function()
   local interrupted_context = { kill_grace_ms = 5, exit_grace_ms = 10,
     on_finish = function(meta) cleanup_reports[#cleanup_reports + 1] = meta end,
   }
-  stdout, stderr, code = stream.run({ "fixture" }, 1000, {}, interrupted_context)
+  stdout, stderr, code, report = stream.run({ "fixture" }, 1000, {}, interrupted_context)
   equal(code, 130)
   equal(stdout, "")
+  check_timings(report)
   interrupted_context.cancel, interrupted_context.on_finish = nil, nil
   vim.wait = original_wait
   late_output(nil, "late successful-looking result\n")
@@ -312,11 +392,13 @@ local ok, err = xpcall(function()
   equal(#cleanup_reports, 1)
   equal(cleanup_reports[1].kind, "cancelled")
   equal(cleanup_reports[1].stats.bytes, 0, "abandoned run accumulated late output")
+  check_timings(cleanup_reports[1])
   vim.system = original_system
 
   -- Verify timer cleanup after normal completion.
   vim.wait(350, function() return false end, 10)
-  check(finished == 1, "timeout or cleanup timer delivered again")
+  check(finished == 1 and timed_finishes == 1 and silent_finishes == 1,
+    "timeout or cleanup timer delivered again")
 end, debug.traceback)
 
 vim.system = original_system

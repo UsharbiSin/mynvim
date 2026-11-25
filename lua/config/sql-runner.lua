@@ -436,12 +436,131 @@ local function open_exact_query_impl(sql, url, opts)
   return true
 end
 
-local function open_exact_query(sql, url, opts)
-  return require("config.sql-result-guard").exact_query(open_exact_query_impl, sql, url, opts)
+local function open_exact_query(sql, url, opts, prefetched)
+  return require("config.sql-result-guard").exact_query(open_exact_query_impl, sql, url, opts, prefetched)
 end
 
 M._open_exact_query = open_exact_query
 M._infer_editable_table = infer_editable_table
+
+local pending_request, last_query
+local query_serial = 0
+local async_events_installed = false
+
+function M.is_running() return pending_request ~= nil end
+
+-- 先使请求失效，再停止取密/客户端；迟到回调不得覆盖新查询的结果。
+function M.cancel_pending()
+  local request = pending_request
+  if not request then return false end
+  pending_request = nil
+  last_query = { status = "cancelled", elapsed_ms = (vim.uv.hrtime() - request.started) / 1e6 }
+  if request.handle then request.handle.cancel() end
+  return true
+end
+
+function M.query_info()
+  if pending_request then
+    return { status = "running", elapsed_ms = (vim.uv.hrtime() - pending_request.started) / 1e6 }
+  end
+  return last_query
+end
+
+local function install_async_events()
+  if async_events_installed then return end
+  async_events_installed = true
+  local group = vim.api.nvim_create_augroup("SqlAsyncQuery", { clear = true })
+  vim.api.nvim_create_autocmd({ "BufWipeout", "WinClosed", "VimLeavePre" }, {
+    group = group,
+    callback = function(event)
+      local request = pending_request
+      if request and (event.event == "VimLeavePre"
+          or (event.event == "BufWipeout" and event.buf == request.buf)
+          or (event.event == "WinClosed" and tonumber(event.match) == request.win)) then
+        M.cancel_pending()
+      end
+    end,
+  })
+  vim.api.nvim_create_user_command("SQLQueryInfo", function()
+    local info = M.query_info()
+    vim.notify(info and vim.inspect(info) or "当前会话还没有后台查询记录", vim.log.levels.INFO)
+  end, { desc = "查看最近 SQL 查询的状态和各阶段耗时（毫秒）" })
+end
+
+local function supports_async(sql, url)
+  if type(url) ~= "string" or not url:match("^mysql:") then return false end
+  if not require("config.sql-statements").is_single_mysql_query(sql) then return false end
+  local grip = require("dadbod-grip")
+  local ok, spec, _, _, mutation = pcall(grip._resolve_query, sql, grip.get_opts().limit, "mysql")
+  return ok and spec and spec.is_raw and not mutation
+end
+
+local function start_query(sql, connection, source_buf, source_win)
+  install_async_events()
+  local request = { buf = source_buf, win = source_win, started = vim.uv.hrtime(), serial = query_serial }
+  pending_request = request
+  local handle, start_err = require("config.sql-query-async").query(sql, connection.url,
+    function(result, err, report)
+      if pending_request ~= request then return end
+      pending_request = nil
+      report = report or {}
+      local completed = vim.tbl_extend("force", {}, report, {
+        status = result and "complete" or "failed",
+        elapsed_ms = report.elapsed_ms or (vim.uv.hrtime() - request.started) / 1e6,
+      })
+      last_query = completed
+      if not result then
+        vim.notify("SQL 执行失败：" .. tostring(err), vim.log.levels.ERROR)
+        return
+      end
+      if not vim.api.nvim_buf_is_valid(source_buf) or not vim.api.nvim_win_is_valid(source_win) then return end
+      local selected = M.current_connection(source_buf)
+      if not selected or selected.url ~= connection.url then
+        vim.notify("SQL 连接已切换，已丢弃旧连接的查询结果", vim.log.levels.INFO)
+        return
+      end
+
+      local previous_win = vim.api.nvim_get_current_win()
+      local target_win = source_win
+      local reuse_win
+      -- 原窗口已经用于别的文件时，在后台新标签页显示结果，保留正在编辑的内容。
+      if vim.api.nvim_win_get_buf(source_win) ~= source_buf then
+        vim.cmd("tabnew")
+        target_win = vim.api.nvim_get_current_win()
+        reuse_win = target_win
+      end
+      local display_start = vim.uv.hrtime()
+      local ok, display_err
+      local published, publish_err = pcall(vim.api.nvim_win_call, target_win, function()
+        ok, display_err = open_exact_query(sql, connection.url, {
+          source_path = vim.api.nvim_buf_get_name(source_buf),
+          reuse_win = reuse_win,
+          elapsed_ms = completed.elapsed_ms,
+        }, result)
+      end)
+      if request.serial ~= query_serial then return end
+      if vim.api.nvim_win_is_valid(previous_win) then vim.api.nvim_set_current_win(previous_win) end
+      last_query = completed
+      last_query.display_ms = (vim.uv.hrtime() - display_start) / 1e6
+      last_query.total_ms = (vim.uv.hrtime() - request.started) / 1e6
+      if not published or not ok then
+        last_query.status = "failed"
+        vim.notify("SQL 结果显示失败：" .. tostring(published and display_err or publish_err), vim.log.levels.ERROR)
+        return
+      end
+      last_query.rows = #result.rows
+      vim.b[source_buf].sql_last_query = last_query
+      vim.notify(("SQL 查询完成：%d 行，%.2f 秒"):format(#result.rows, last_query.total_ms / 1000), vim.log.levels.INFO)
+    end)
+  request.handle = handle
+  if not handle then
+    if pending_request == request then pending_request = nil end
+    last_query = { status = "failed", elapsed_ms = (vim.uv.hrtime() - request.started) / 1e6 }
+    vim.notify("SQL 执行失败：" .. tostring(start_err), vim.log.levels.ERROR)
+    return
+  end
+  vim.notify("SQL 已在后台执行；可用 :SQLCancel 取消", vim.log.levels.INFO)
+end
 
 function M.run(sql)
   if not sql or sql:match("^%s*$") then
@@ -452,14 +571,23 @@ function M.run(sql)
     return
   end
 
+  M.cancel_pending()
+  query_serial = query_serial + 1
+  local serial = query_serial
+  local guard = require("config.sql-result-guard")
+  if guard.cancel_active then guard.cancel_active() end
   local source_win = vim.api.nvim_get_current_win()
   local source_buf = vim.api.nvim_win_get_buf(source_win)
   M.with_connection(function(connection)
     -- 选库可能异步返回，结果窗口和查询取消逻辑都依赖发起查询的窗口。
-    if not vim.api.nvim_win_is_valid(source_win) or vim.api.nvim_win_get_buf(source_win) ~= source_buf then
+    if serial ~= query_serial or not vim.api.nvim_win_is_valid(source_win) or vim.api.nvim_win_get_buf(source_win) ~= source_buf then
       return
     end
     vim.api.nvim_set_current_win(source_win)
+    if supports_async(sql, connection.url) then
+      start_query(sql, connection, source_buf, source_win)
+      return
+    end
     local ok, err = open_exact_query(sql, connection.url, {
       source_path = vim.api.nvim_buf_get_name(source_buf),
     })
