@@ -615,7 +615,7 @@ function M.export_result()
       path = vim.fs.normalize(vim.fn.fnamemodify(path, ":p"))
       if vim.fn.fnamemodify(path, ":e"):lower() ~= format then path = path .. "." .. format end
       if vim.fn.filereadable(path) == 1 then
-        local choice = vim.fn.confirm("文件已存在，是否覆盖？\n" .. path, "&覆盖\n&取消", 2)
+        local choice = vim.fn.confirm("File already exists. Overwrite it?\n" .. path, "&Overwrite\n&Cancel", 2)
         if choice ~= 1 then return end
       end
       local python
