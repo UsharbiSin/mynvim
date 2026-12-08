@@ -308,6 +308,8 @@ LSP `K` 不受影响。排序重新查询数据时会保留当前结果窗口的
 
 ## Markdown 与 Vimwiki
 
+普通 Markdown 中，把光标放在目录链接、跨文件链接或 `[[页面#标题|别名]]` 上，按 `Enter` 跳转，按 `Ctrl-O` 返回原位置。
+
 Vimwiki 在 Linux 使用 `~/vimwiki/`，在 Windows 使用 `E:/@home/usharbisin/vimwiki/`，语法为 Markdown，扩展名为 `.md`。浏览器预览、编辑器内
 渲染、图片粘贴和表格编辑是四套独立能力：
 
