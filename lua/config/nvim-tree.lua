@@ -86,7 +86,7 @@ local function my_on_attach(bufnr)
   vim.keymap.set('n', '.', api.filter.dotfiles.toggle, opts('开关显示隐藏文件'))
   vim.keymap.set('n', 'zh', api.filter.dotfiles.toggle, opts('开关显示隐藏文件'))
   vim.keymap.set('n', 'I', api.filter.git.ignored.toggle, opts('开关显示 Git 忽略文件'))
-  vim.keymap.set('n', 'X', api.node.run.system, opts('使用系统默认应用打开'))
+  vim.keymap.set('n', 'X', require('config.nvim-tree-open').open, opts('使用系统默认应用打开并聚焦对应窗口'))
 
   -- ================= 文件操作 =================
   vim.keymap.set('n', 'a', api.fs.create, opts('新建文件或目录（以 / 结尾即为目录）'))
