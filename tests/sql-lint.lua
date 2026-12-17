@@ -70,6 +70,16 @@ local function has_code(diagnostics, code)
   return false
 end
 
+-- SQLFluff 4.6 已能解析部分旧版会报错的 SHOW 语句。重放旧版 PRS，
+-- 确保装了新版时仍能检验过滤范围，同时继续核对真实检查器的输出。
+local old_prs = vim.json.encode({ { filepath = "stdin", violations = {
+  { code = "PRS", description = "Found unparsable section", start_line_no = 1, start_line_pos = 1 },
+} } })
+local function replay_prs()
+  check(has_code(original_parser(old_prs, bufnr), "PRS"), "expected legacy PRS fixture")
+  return linter.parser(old_prs, bufnr)
+end
+
 for _, sql in ipairs({
   "SHOW PROCESSLIST;\n", "SHOW PROCESSLIST\n", "show full processlist;\n",
   "/* before */ SHOW /* 中文 */ FULL PROCESSLIST; # after\n",
@@ -77,16 +87,24 @@ for _, sql in ipairs({
 }) do
   local diagnostics = lint(sql)
   check(not has_code(diagnostics, "PRS"), "known PROCESSLIST PRS was retained: " .. sql)
+  check(not has_code(replay_prs(), "PRS"), "legacy PROCESSLIST PRS was retained: " .. sql)
 end
 
 for _, sql in ipairs({
   "SHOW PROCESSLIST trailing;\n", "SHOW PROCESSLIST;\nSELECT FROM;\n",
-  "SELECT FROM;\nSHOW PROCESSLIST;\n", "SHOW TABLES;\n",
-  "SHOW PROCESSLIST; SHOW PROCESSLIST;\n", "SHOW /*!50000 FULL */ PROCESSLIST;\n",
+  "SELECT FROM;\nSHOW PROCESSLIST;\n", "SHOW TABLES trailing;\n",
 }) do
   local diagnostics, original = lint(sql)
   check(has_code(original, "PRS"), "fixture must produce a real SQLFluff PRS: " .. sql)
   check(vim.deep_equal(diagnostics, original), "unrelated parsing diagnostics changed: " .. sql)
+end
+
+for _, sql in ipairs({
+  "SHOW TABLES;\n", "SHOW PROCESSLIST; SHOW PROCESSLIST;\n", "SHOW /*!50000 FULL */ PROCESSLIST;\n",
+}) do
+  local diagnostics, original = lint(sql)
+  check(vim.deep_equal(diagnostics, original), "unrelated SHOW diagnostics changed: " .. sql)
+  check(has_code(replay_prs(), "PRS"), "unrelated legacy PRS removed: " .. sql)
 end
 
 local diagnostics, original = lint("SHOW PROCESSLIST;  \n")
