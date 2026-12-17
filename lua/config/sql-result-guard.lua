@@ -157,6 +157,7 @@ function M.cancel_active()
 end
 
 function M.cancel()
+  if require("config.sql-session").cancel() then return true end
   local runner = package.loaded["config.sql-runner"]
   if runner and runner.cancel_pending and runner.cancel_pending() then
     vim.notify("SQL 查询已取消；已保留原结果", vim.log.levels.INFO)

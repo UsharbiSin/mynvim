@@ -55,7 +55,7 @@ local db = require("dadbod-grip.db")
 local view = require("dadbod-grip.view")
 local query = require("dadbod-grip.query")
 -- Observe the real db.query; never fabricate data here. Prefetched publication
--- must bypass it, while legacy multi-statement routing still reaches it.
+-- and the dedicated script client must both bypass it.
 local original_db_query = db.query
 db.query = function(sql, connection)
   base_queries[#base_queries + 1] = { sql = sql, url = connection }
@@ -377,14 +377,32 @@ test("reentrant query during metadata publication keeps the newest generation", 
   check(runner.query_info().status == "complete" and #histories == before_history + 1, "new completion diagnostics must survive")
 end)
 
-test("multi SELECT retains the real synchronous legacy route", function()
+require("config.sql-session").setup()
+
+test("multi SELECT goes intact to a persistent session without a grid or extra COUNT", function()
   local sql = "SELECT id FROM people; SELECT status FROM people;"
-  source(sql)
-  local before_async, before_sync, before_base = #requests, #sync_calls, #base_queries
+  local buf = source(sql)
+  local client = require("config.sql-session-client")
+  local create, sent, closed = client.new, {}, false
+  client.new = function()
+    return { id = "9", close = function() closed = true end,
+      send = function(input, _, done)
+        sent[#sent + 1] = input
+        done({ { columns = { "id" }, rows = { { "12" } } }, { columns = { "status" }, rows = { { "ok" } } } }, "")
+      end }
+  end
+  local before = #requests
   runner.run(sql)
-  check(#requests == before_async and not runner.is_running(), "multiple statements must not enter the async query channel")
-  check(#sync_calls == before_sync + 1 and #base_queries == before_base + 1, "real legacy path must reach synchronous boundary")
-  check(sync_calls[#sync_calls].opts.stdin:find(sql:gsub(";%s*$", ""), 1, true) ~= nil, "legacy route must preserve statement text")
+  runner.run("SELECT @value;")
+  client.new = create
+  local session = assert(require("config.sql-session").get(buf))
+  check(#requests == before and not runner.is_running(), "scripts must not enter the grid query channel")
+  check(vim.deep_equal(sent, { sql, "SELECT @value;" }), "preserve both requests")
+  check(text(session.result):find("12", 1, true) ~= nil, "render first result")
+  require("config.sql-script-grid").switch(session, 2)
+  check(text(session.result):find("status", 1, true) ~= nil and #sent == 2, "switch without executing")
+  vim.cmd("GripClose")
+  check(closed, "dedicated client must close")
 end)
 
 test("mutating CTE retains the real legacy confirmation route", function()
@@ -402,7 +420,7 @@ test("no asynchronous query performed automatic COUNT or blocking wait", functio
   for _, request in ipairs(requests) do
     check(not request.opts.stdin:find("COUNT", 1, true), "automatic COUNT reached asynchronous transport")
   end
-  check(#base_queries == 1 and #sync_calls == 1, "only the explicit legacy multi-SELECT test may reach old query/transport")
+  check(#base_queries == 0 and #sync_calls == 0, "no script may reach legacy transport")
 end)
 
 runner.cancel_pending()

@@ -39,6 +39,22 @@ local function client_args(args)
   return result
 end
 
+-- 持久客户端也必须经过与单次查询相同的目标校验和取密边界。
+function M.session_client(args, password, callback)
+  local name = marker_name({ env = { MYSQL_PWD = password } })
+  local function ready(secret, err)
+    if err then callback(nil, nil, err); return end
+    local env = credentials.environment()
+    env.MYSQL_PWD = secret
+    callback(client_args(args), env)
+    env.MYSQL_PWD = nil
+  end
+  if not name then ready(password); return end
+  local profile, err = validate_target(args, name)
+  if not profile then ready(nil, err); return end
+  credentials.fetch(name, ready)
+end
+
 local function run_secure(args, timeout_ms, callback, opts, name)
   local guard = opts and opts._sql_result_guard
   local active, process = true, nil

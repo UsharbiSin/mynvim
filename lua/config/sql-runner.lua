@@ -16,6 +16,10 @@ function M.current_connection(bufnr)
 end
 
 function M.select_connection(on_select)
+  if require("config.sql-session").get() then
+    vim.notify("请先用 :GripClose 结束当前脚本会话再切换连接", vim.log.levels.WARN)
+    return
+  end
   local items = M.connections()
   local source_buf = vim.api.nvim_get_current_buf()
 
@@ -562,7 +566,7 @@ local function start_query(sql, connection, source_buf, source_win)
   vim.notify("SQL 已在后台执行；可用 :SQLCancel 取消", vim.log.levels.INFO)
 end
 
-function M.run(sql)
+function M.run(sql, force_script)
   if not sql or sql:match("^%s*$") then
     vim.notify(
       "没有可执行的 SQL",
@@ -584,6 +588,7 @@ function M.run(sql)
       return
     end
     vim.api.nvim_set_current_win(source_win)
+    if require("config.sql-session").route(source_buf, connection, sql, force_script) then return end
     if supports_async(sql, connection.url) then
       start_query(sql, connection, source_buf, source_win)
       return

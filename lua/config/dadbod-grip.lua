@@ -22,3 +22,4 @@ require("config.sql-result-guard").install({
   max_bytes = 16 * 1024 * 1024,
   max_stderr_bytes = 64 * 1024,
 })
+require("config.sql-session").setup()

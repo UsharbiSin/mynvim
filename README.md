@@ -295,8 +295,11 @@ Windows 专项测试会同时检查命令存在、快捷键范围和 SQLS 格式
 [sqls.nvim](docs/plugins/language/sqls.nvim.md)。
 
 需要像数据库管理软件一样浏览并编辑表数据时，按 `<Space>sg` 打开 Dadbod Grip。单元格修改会
-先暂存，可审核生成的 SQL 后再用一个事务提交。MySQL 模式要求系统能够找到 `mysql.exe`，
+先暂存，可审核生成的 SQL 后再用一个事务提交。MySQL 模式要求系统能够找到 `mysql`（Windows 下为 `mysql.exe`），
 安装和操作步骤见 [dadbod-grip.nvim](docs/plugins/language/dadbod-grip.nvim.md)。
+
+在 SQL 文件中按 `<Space>sc` 选择连接，按 `<Space>sr` 执行全文或选中行。MySQL 多语句脚本在当前文件的独立会话中执行，
+用 `Tab` 和 `Shift-Tab` 切换结果集，用 `:GripCommit` 提交或 `:GripRollback` 回滚，最后用 `:GripClose` 断开。
 
 按 `<Space>st` 打开带中文表注释和列注释的数据库侧栏，`/` 可同时按技术名称和注释筛选；
 在 Grip 查询结果中按 `K` 查看光标所在字段的类型和注释，按 `Ctrl-h` / `Ctrl-l` 将当前列
