@@ -229,6 +229,19 @@ function M.start(args, timeout_ms, sys_opts, context, callback)
   context = context or {}
   callback = callback or function() end
   local collector, config_err = M.new_collector(context.budget, context.format)
+  -- 专用导出路径只保留一个输出块；仍使用相同的超时、错误和进程回收逻辑。
+  if collector and context.export_write then
+    function collector:feed(chunk)
+      local ok, written = pcall(context.export_write, chunk)
+      if not ok or not written then
+        self.failure = failure("write", "写入导出文件失败，请检查磁盘空间")
+        return false
+      end
+      self.stats.bytes = self.stats.bytes + #chunk
+      return true
+    end
+    function collector:finish() return "" end
+  end
   local timeout = delay_ms(timeout_ms, 30000)
   local kill_grace = delay_ms(context.kill_grace_ms, 250)
   local exit_grace = delay_ms(context.exit_grace_ms, 1000)

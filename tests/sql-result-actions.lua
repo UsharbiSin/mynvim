@@ -151,7 +151,7 @@ vim.wait(1000, function()
   return vim.fn.maparg("<leader>sx", "n", false, true).buffer == 1
 end)
 assert(
-  vim.fn.maparg("<leader>sx", "n", false, true).desc == "SQL：导出当前结果页为 XLSX 或 CSV",
+  vim.fn.maparg("<leader>sx", "n", false, true).desc == "SQL：导出全部匹配行（XLSX 或 CSV）",
   "result grid must expose the export mapping"
 )
 assert(

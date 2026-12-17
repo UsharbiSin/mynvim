@@ -28,6 +28,9 @@
 
 `<Space>st` 打开表仍按 `LIMIT 1000` 加载；排序、筛选和翻页保持原数据库重查逻辑。不会为了这套保护额外执行 COUNT 或 EXPLAIN。
 
+在 MySQL 分页网格按 `<Space>sx` 会按当前筛选和排序重查全部匹配行。导出数据分块写入临时文件，
+不进入网格，也不受网格行数上限约束。原 SQL 已完整加载时，直接导出当前网格。
+
 例如超过行数上限会提示：
 
 ```text
@@ -116,6 +119,8 @@ nvim --headless -u NONE -i NONE -l tests/sql-runner-async.lua
 nvim --headless -u NONE -i NONE -l tests/sql-session.lua
 nvim --headless -u NONE -i NONE -l tests/sql-schema.lua
 nvim --headless -u NONE -i NONE -l tests/sql-grid-speed.lua
+nvim --headless -u NONE -i NONE -l tests/sql-full-export.lua
+python -B tests/sql_export.py
 ```
 
 这些套件不连接真实数据库。流测试只启动可控的合成客户端，覆盖边界、单字节分块、超长单行、取消、超时及迟到回调。集成测试加载真实 Grip，检查失败前不复制/渲染、旧结果和元数据保留、编辑/导入、本地排序、新旧查询竞争和结果引用释放。异步集成另检查完整的 1005 行结果、主 SQL 只执行一次、正常与后台结果窗口、取消后的迟到回调、历史耗时、多语句脚本分流和单条写操作的确认流程。

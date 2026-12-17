@@ -5,6 +5,9 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
+from collections.abc import Iterable
+from itertools import chain
 from pathlib import Path
 import sys
 import tempfile
@@ -40,7 +43,7 @@ def atomic_target(path: Path) -> tuple[Path, int]:
     return Path(name), descriptor
 
 
-def export_csv(path: Path, columns: list[str], rows: list[list[object]]) -> None:
+def export_csv(path: Path, columns: list[str], rows: Iterable[list[object]]) -> None:
     temporary, descriptor = atomic_target(path)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8-sig", newline="") as stream:
@@ -53,25 +56,49 @@ def export_csv(path: Path, columns: list[str], rows: list[list[object]]) -> None
         raise
 
 
-def worksheet_xml(columns: list[str], rows: list[list[object]]) -> str:
-    values = [columns, *rows]
-    xml_rows = []
-    for row_index, row in enumerate(values, 1):
+def write_sheet(stream, columns, rows):
+    stream.write(b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                 b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>')
+    names = [column_name(i + 1) for i in range(len(columns))]
+    for index, row in enumerate(chain([columns], rows), 1):
+        if index > 1048576:
+            raise ValueError("超过 XLSX 单表行数上限，请导出 CSV")
         cells = []
-        for column_index, value in enumerate(row, 1):
-            text = escape(valid_xml_text(value)[:32767])
-            reference = f"{column_name(column_index)}{row_index}"
-            cells.append(f'<c r="{reference}" t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>')
-        xml_rows.append(f'<row r="{row_index}">{"".join(cells)}</row>')
-    return (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        f'<sheetData>{"".join(xml_rows)}</sheetData></worksheet>'
-    )
+        for name, value in zip(names, row):
+            text = valid_xml_text(value)
+            if len(text) > 32767:
+                raise ValueError("单元格超过 XLSX 字符上限，请导出 CSV")
+            cells.append(f'<c r="{name}{index}" t="inlineStr"><is><t xml:space="preserve">{escape(text)}</t></is></c>')
+        stream.write(f'<row r="{index}">{"".join(cells)}</row>'.encode())
+    stream.write(b'</sheetData></worksheet>')
 
 
-def export_xlsx(path: Path, columns: list[str], rows: list[list[object]]) -> None:
-    if len(columns) > 16384 or len(rows) >= 1048576:
+def batch_rows(path, columns):
+    # MySQL --batch escapes field separators. Decode once, preserving literal backslashes.
+    escapes = {"t": "\t", "n": "\n", "0": "\0", "\\": "\\"}
+
+    def decode(field):
+        if field == r"\N":
+            return ""
+        return re.sub(r"\\([tn0\\])", lambda m: escapes[m[1]], field) if "\\" in field else field
+
+    with open(path, "rb") as source:
+        header = next(source, None)
+        if header is None:
+            return
+        names = [decode(x) for x in header.rstrip(b"\r\n").decode().split("\t")]
+        if sorted(names) != sorted(columns) or len(set(names)) != len(names):
+            raise ValueError("结果列已变化，请刷新后重试")
+        order = [names.index(name) for name in columns]
+        for line in source:
+            fields = line.removesuffix(b"\n").removesuffix(b"\r").decode().split("\t")
+            if len(fields) != len(order):
+                raise ValueError("导出数据列数不匹配")
+            yield [decode(fields[i]) for i in order]
+
+
+def export_xlsx(path: Path, columns: list[str], rows: Iterable[list[object]]) -> None:
+    if len(columns) > 16384:
         raise ValueError("result exceeds the XLSX row or column limit")
     temporary, descriptor = atomic_target(path)
     os.close(descriptor)
@@ -104,7 +131,8 @@ def export_xlsx(path: Path, columns: list[str], rows: list[list[object]]) -> Non
                 '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
                 'Target="worksheets/sheet1.xml"/></Relationships>'
             ))
-            archive.writestr("xl/worksheets/sheet1.xml", worksheet_xml(columns, rows))
+            with archive.open("xl/worksheets/sheet1.xml", "w", force_zip64=True) as sheet:
+                write_sheet(sheet, columns, rows)
         with zipfile.ZipFile(temporary) as archive:
             if archive.testzip() is not None:
                 raise ValueError("generated XLSX ZIP is invalid")
@@ -118,19 +146,28 @@ def main() -> None:
     payload = json.load(sys.stdin)
     path = Path(payload["path"]).expanduser().resolve()
     columns = [str(value) for value in payload.get("columns", [])]
-    rows = payload.get("rows", [])
+    source = batch_rows(payload["batch_path"], columns) if "batch_path" in payload else payload.get("rows", [])
     kind = payload["format"].lower()
     if not columns:
         raise ValueError("result has no columns")
-    if any(len(row) != len(columns) for row in rows):
-        raise ValueError("result rows do not match the columns")
+    count = 0
+
+    def checked():
+        nonlocal count
+        for row in source:
+            if len(row) != len(columns):
+                raise ValueError("result rows do not match the columns")
+            count += 1
+            yield row
+
+    rows = checked()
     if kind == "csv":
         export_csv(path, columns, rows)
     elif kind == "xlsx":
         export_xlsx(path, columns, rows)
     else:
         raise ValueError(f"unsupported export format: {kind}")
-    print(json.dumps({"path": str(path), "rows": len(rows), "format": kind}, ensure_ascii=False))
+    print(json.dumps({"path": str(path), "rows": count, "format": kind}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

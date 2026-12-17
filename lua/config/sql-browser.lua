@@ -628,25 +628,47 @@ function M.export_result()
         return
       end
       local script = vim.fs.joinpath(vim.fn.stdpath("config"), "scripts", "sql_export.py")
-      local rows = export_rows(session.state)
-      local payload = vim.json.encode({
-        format = format,
-        path = path,
-        columns = session.state.columns,
-        rows = rows,
-      })
-      export_in_progress[bufnr] = true
-      vim.notify("正在导出查询结果……")
-      vim.system({ python, script }, { text = true, stdin = payload }, function(result)
-        export_in_progress[bufnr] = nil
-        vim.schedule(function()
-          if result.code ~= 0 then
-            local message = vim.trim(result.stderr or "")
-            vim.notify("查询结果导出失败：" .. (message ~= "" and message or "未知错误"), vim.log.levels.ERROR)
+      if view._sessions[bufnr] ~= session or export_in_progress[bufnr] then return end
+      local payload = { format = format, path = path, columns = vim.deepcopy(session.state.columns) }
+      local spec, sql = session.query_spec
+      local paged = spec and not spec._sql_exact and not session.pending_mutation
+        and (spec.table_name or (spec.is_raw and spec.base_sql and session.total_rows == nil))
+      if paged then
+        if require("dadbod-grip.data").has_changes(session.state)
+            and vim.fn.confirm("全量导出将读取数据库中的值，不包含暂存修改。继续导出？",
+              "&导出\n&取消", 2) ~= 1 then return end
+        sql = require("dadbod-grip.query").build_sql(spec, { paginate = false })
+        if not (session.url or ""):match("^mysql://") then
+          -- 其他适配器仍使用其原有的受保护查询接口。
+          local result, err = require("dadbod-grip.db").query(sql, session.url)
+          if not result then
+            vim.notify("查询结果导出失败：" .. tostring(err), vim.log.levels.ERROR)
             return
           end
-          vim.notify(("已导出 %d 行到：%s"):format(#rows, path))
-        end)
+          if #result.rows > 0 then
+            local ordered = reorder_result_state(result, payload.columns)
+            if not vim.deep_equal(ordered.columns, payload.columns) then
+              vim.notify("结果列已变化，请刷新后重试", vim.log.levels.ERROR)
+              return
+            end
+            payload.rows = ordered.rows
+          else
+            payload.rows = {}
+          end
+          sql = nil
+        end
+      else
+        payload.rows = export_rows(session.state)
+      end
+      export_in_progress[bufnr] = true
+      vim.notify("正在导出全部查询结果……")
+      require("config.sql-export").run(python, script, payload, sql, session.url, function(count, err)
+        export_in_progress[bufnr] = nil
+        if not count then
+          vim.notify("查询结果导出失败：" .. tostring(err), vim.log.levels.ERROR)
+          return
+        end
+        vim.notify(("已导出 %d 行到：%s"):format(count, path))
       end)
     end)
   end)
@@ -1510,7 +1532,7 @@ function M.setup()
         vim.keymap.set("n", "<leader>sx", M.export_result, {
           buffer = event.buf,
           silent = true,
-          desc = "SQL：导出当前结果页为 XLSX 或 CSV",
+          desc = "SQL：导出全部匹配行（XLSX 或 CSV）",
         })
       end)
     end,

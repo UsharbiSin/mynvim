@@ -2,7 +2,7 @@
 -- 沿用既有凭据和有界接收器，不在这里等待、分页、统计或重写用户 SQL。
 local M = {}
 
-function M.query(sql, url, callback)
+function M.query(sql, url, callback, export_write)
   if type(callback) ~= "function" then return nil, "SQL 查询缺少完成回调" end
   if type(sql) ~= "string" or sql:match("^%s*$") then return nil, "没有可执行的 SQL" end
 
@@ -39,7 +39,7 @@ function M.query(sql, url, callback)
   end
   if parsed.dbname then args[#args + 1] = parsed.dbname end
   local prelude = "SET sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES';\n"
-  if config.readonly then prelude = prelude .. "SET SESSION TRANSACTION READ ONLY;\n" end
+  if config.readonly or export_write then prelude = prelude .. "SET SESSION TRANSACTION READ ONLY;\n" end
   local env = {}
   if parsed.pass and parsed.pass ~= "" then env.MYSQL_PWD = parsed.pass end
 
@@ -92,6 +92,7 @@ function M.query(sql, url, callback)
 
   local context = {
     budget = limits,
+    export_write = export_write,
     on_start = function(receiver)
       stream_handle = receiver
       local timing = receiver.get_timings()
@@ -129,6 +130,7 @@ function M.query(sql, url, callback)
       return
     end
 
+    if export_write then return queue(true, nil, report) end
     local parse_started = vim.uv.hrtime()
     local parsed_result, result = pcall(db.parse_batch, stdout)
     if not parsed_result or not result then
