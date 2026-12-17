@@ -27,7 +27,7 @@ end
 
 local fields = {
   "state", "query_spec", "query_sql", "total_rows", "elapsed_ms", "last_action",
-  "_render", "_undo_stack", "_redo_stack",
+  "_render", "_undo_stack", "_redo_stack", "_sql_keys_at", "_column_info",
 }
 
 local function snapshot(session)
@@ -147,7 +147,7 @@ function M.wrap_refresh(bufnr, name, callback)
   if not installed then return callback end
   return function(...)
     return operation(callback, pack(...), {
-      bufnr = bufnr, refresh_handoff = { bufnr = bufnr, name = name },
+      bufnr = bufnr, prefetched = select(3, ...), refresh_handoff = { bufnr = bufnr, name = name },
     })
   end
 end
@@ -234,6 +234,40 @@ function M.install(opts)
     and type(history.record) == "function",
     "Dadbod Grip 结果接口已变化，请更新结果保护兼容层")
 
+  -- 只复用同一结果窗口、连接及表近期获取的结构，不缓存密码或业务行。
+  -- 时间戳来自真正的读取，连续筛选不能无限续期。显式刷新仍重新查库。
+  local function recent_schema(tbl, url)
+    local session = current and current.query_timing and current.session
+    if require("config.sql-schema").recent(session, tbl, url) then return session end
+  end
+  local function prefetched_schema(tbl, url)
+    local schema = current and current.query_timing and current.query_timing.schema
+    if schema and schema.tbl == tbl and schema.url == url then return schema end
+  end
+  local original_info = db.get_column_info
+  db.get_column_info = function(tbl, url)
+    local schema = prefetched_schema(tbl, url)
+    if schema then return schema.columns end
+    return original_info(tbl, url)
+  end
+  local original_keys = db.get_primary_keys
+  db.get_primary_keys = function(tbl, url)
+    local schema = prefetched_schema(tbl, url)
+    if schema then
+      current.keys_at = schema.at
+      return schema.keys
+    end
+    local session = recent_schema(tbl, url)
+    if session and not session.state.readonly and session.state.pks and #session.state.pks > 0 then
+      current.keys_at = session._sql_keys_at
+      return vim.deepcopy(session.state.pks)
+    end
+    local owner = current
+    local keys, err = original_keys(tbl, url)
+    if owner and not err then owner.keys_at = vim.uv.hrtime() end
+    return keys, err
+  end
+
   local original_run, original_mysql, original_query = adapters.run_cmd, mysql.query, db.query
   local original_open, original_callbacks = grip.open, view.set_callbacks
 
@@ -287,7 +321,8 @@ function M.install(opts)
       if sql ~= cached.sql or url ~= cached.url then
         abort("后台结果与待显示查询不匹配；未重新执行 SQL")
       end
-      owner.query_timing = { sql = sql, url = url, elapsed_ms = cached.result.elapsed_ms }
+      owner.query_timing = { sql = sql, url = url, elapsed_ms = cached.result.elapsed_ms, schema = cached.result._sql_schema }
+      cached.result._sql_schema = nil
       result, owner.prefetched = cached.result, nil
     else
       result, query_err = original_query(...)
@@ -394,6 +429,21 @@ function M.install(opts)
     check_state(state)
     local previous = rendering_session
     rendering_session = view._sessions[bufnr]
+    if rendering_session and current then
+      local schema = prefetched_schema(state.table_name, state.url)
+      if schema then
+        rendering_session._column_info = schema.columns
+      elseif current.publishing then
+        local previous_session = recent_schema(state.table_name, state.url)
+        if previous_session and current.keys_at == previous_session._sql_keys_at then
+          rendering_session._column_info = previous_session._column_info
+        end
+      end
+      if current.query_timing and rendering_session == current.session then
+        rendering_session.elapsed_ms = current.query_timing.elapsed_ms
+      end
+      if current.keys_at then rendering_session._sql_keys_at = current.keys_at end
+    end
     local result = pack(pcall(original_render, bufnr, state))
     rendering_session = previous
     if not result[1] then error(result[2], 0) end

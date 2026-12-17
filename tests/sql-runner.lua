@@ -340,8 +340,8 @@ WHERE record_id IN (SELECT id FROM role_id)
     end)
   end)
 
+  require("config.sql-browser").setup()
   test("custom browser filtering preserves safety checks", function()
-    require("config.sql-browser").setup()
     local session, bufnr = open(cte)
     session.on_requery(bufnr, query.add_filter(session.query_spec, "id = 2"))
     editable(view._sessions[bufnr], "orders")
@@ -354,6 +354,40 @@ WHERE record_id IN (SELECT id FROM role_id)
     assert(#current.state.rows == 1 and current.state.rows[1][1] == "999",
       "fixture did not execute the UNION appended through the filter")
     readonly(current)
+  end)
+
+  test("i reopens the selected / filter on a read-only result", function()
+    local session, buf = open("SELECT status AS bill_id FROM orders")
+    readonly(session)
+    assert(vim.wait(1000, function() return session._sql_browser_requery_wrapped end))
+    local function filter(key, default, value)
+      local prompted = false
+      with_override(vim.ui, "input", function(opts, callback)
+        assert(opts.prompt:find('WHERE "bill_id"', 1, true), opts.prompt)
+        assert(opts.default == default, vim.inspect(opts))
+        prompted = true
+        callback(value)
+      end, function() vim.api.nvim_feedkeys(key, "xt", false) end)
+      assert(prompted, "expected a filter prompt on " .. key)
+      assert(#session.query_spec.filters == 1)
+      local clause = session.query_spec.filters[1].clause
+      assert(session.query_sql:find(clause, 1, true), session.query_sql)
+      if key == "/" then
+        local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        vim.api.nvim_win_set_cursor(0, { vim.fn.index(lines, " ▾ " .. clause) + 1, 15 })
+      end
+      assert(vim.api.nvim_get_current_line() == " ▾ " .. clause, "cursor should follow the edited filter")
+    end
+    vim.api.nvim_win_set_cursor(0, { session._render.data_start, 4 })
+    filter("/", nil, "= 'open'")
+    assert(#session.state.rows == 1 and session.state.rows[1][1] == "open")
+    filter("i", "= 'open'", "= 'missing'")
+    assert(#session.state.rows == 0)
+    filter("i", "= 'missing'", "los")
+    assert(#session.state.rows == 1 and session.state.rows[1][1] == "closed")
+    filter("i", "LIKE '%los%'", "o")
+    assert(#session.state.rows == 2)
+    readonly(session)
   end)
 
   test("fixture data is unchanged", function()

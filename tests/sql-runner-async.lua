@@ -67,6 +67,11 @@ adapters.run_cmd = function(args, timeout, opts)
   error("offline synchronous transport stopped")
 end
 adapters.run_cmd_async = function(args, timeout, callback, opts)
+  if opts.stdin:find("AS grip_pk_position", 1, true) then
+    -- Force the legacy fallback to exercise its reentrant metadata hooks.
+    callback("", "metadata unavailable", 1)
+    return function() end
+  end
   local request = { args = args, timeout = timeout, callback = callback, opts = opts, cancellations = 0 }
   requests[#requests + 1] = request
   local function cancel() request.cancellations = request.cancellations + 1 end
@@ -184,7 +189,7 @@ test("complete original SQL, real 1005-row grid and editing metadata", function(
   check(not runner.is_running() and runner.query_info().status == "complete", "query must complete after callback")
   check(vim.api.nvim_win_get_buf(win) == buf and text(buf) == source_text and vim.bo[buf].modified == source_modified,
     "normal completion must retain the source SQL buffer, text and modified state")
-  check(vim.api.nvim_get_current_win() == win and vim.api.nvim_get_current_buf() == buf, "normal completion must retain SQL editing focus")
+  check(vim.api.nvim_get_current_win() == result_win and vim.api.nvim_get_current_buf() == result_buf, "foreground completion must show and focus the result")
   check(result_win ~= win and vim.api.nvim_win_get_tabpage(result_win) == vim.api.nvim_win_get_tabpage(win),
     "normal result must appear in a separate window in the source tab")
   check(#session.state.rows == 1005 and session.state.rows[1005][1] == "1005", "all 1005 rows must survive")
@@ -266,8 +271,8 @@ test("a successful rerun from SQL reuses the result split and preserves the edit
       and #session.state.rows == 3 and session.state.rows[1][2] == "after rerun",
     "successful rerun must replace only the result")
   check(vim.api.nvim_win_get_buf(source_win) == source_buf and text(source_buf) == source_text
-      and vim.api.nvim_get_current_win() == source_win,
-    "successful rerun must retain the SQL source and editing focus")
+      and vim.api.nvim_get_current_win() == next_result_win,
+    "foreground rerun must preserve the SQL source and focus the refreshed grid")
 end)
 
 test("a newer query supersedes an older pending request", function()

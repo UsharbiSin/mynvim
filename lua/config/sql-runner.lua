@@ -378,6 +378,7 @@ local function open_exact_query_impl(sql, url, opts)
     local spec = view_opts and view_opts.query_spec
     if spec and spec.is_raw and spec.base_sql == cleaned_sql then
       local row_count = #(result_state.rows or {})
+      spec._sql_exact = true
       spec.page, spec.page_size = 1, math.max(row_count, 1)
       view_opts = vim.tbl_extend("force", {}, view_opts, { total_rows = row_count })
 
@@ -458,6 +459,7 @@ function M.cancel_pending()
   local request = pending_request
   if not request then return false end
   pending_request = nil
+  request.close()
   last_query = { status = "cancelled", elapsed_ms = (vim.uv.hrtime() - request.started) / 1e6 }
   if request.handle then request.handle.cancel() end
   return true
@@ -495,23 +497,26 @@ local function supports_async(sql, url)
   if type(url) ~= "string" or not url:match("^mysql:") then return false end
   if not require("config.sql-statements").is_single_mysql_query(sql) then return false end
   local grip = require("dadbod-grip")
-  local ok, spec, _, _, mutation = pcall(grip._resolve_query, sql, grip.get_opts().limit, "mysql")
-  return ok and spec and spec.is_raw and not mutation
+  local ok, spec, tbl, _, mutation = pcall(grip._resolve_query, sql, grip.get_opts().limit, "mysql")
+  return ok and spec and spec.is_raw and not mutation, tbl
 end
 
-local function start_query(sql, connection, source_buf, source_win)
+local function start_query(sql, connection, source_buf, source_win, refresh, tbl)
   install_async_events()
   local request = { buf = source_buf, win = source_win, started = vim.uv.hrtime(), serial = query_serial }
+  request.close = require("config.sql-progress")(refresh and "正在筛选…" or "正在查询…")
   pending_request = request
-  local handle, start_err = require("config.sql-query-async").query(sql, connection.url,
+  local handle, start_err = require("config.sql-schema").query(sql, connection.url, tbl,
     function(result, err, report)
       if pending_request ~= request then return end
       pending_request = nil
+      request.close()
       report = report or {}
       local completed = vim.tbl_extend("force", {}, report, {
         status = result and "complete" or "failed",
         elapsed_ms = report.elapsed_ms or (vim.uv.hrtime() - request.started) / 1e6,
       })
+      if result and result._sql_schema then completed.schema_ms = result._sql_schema.elapsed_ms end
       last_query = completed
       if not result then
         vim.notify("SQL 执行失败：" .. tostring(err), vim.log.levels.ERROR)
@@ -519,7 +524,7 @@ local function start_query(sql, connection, source_buf, source_win)
       end
       if not vim.api.nvim_buf_is_valid(source_buf) or not vim.api.nvim_win_is_valid(source_win) then return end
       local selected = M.current_connection(source_buf)
-      if not selected or selected.url ~= connection.url then
+      if not refresh and (not selected or selected.url ~= connection.url) then
         vim.notify("SQL 连接已切换，已丢弃旧连接的查询结果", vim.log.levels.INFO)
         return
       end
@@ -529,21 +534,34 @@ local function start_query(sql, connection, source_buf, source_win)
       local reuse_win
       -- 原窗口已经用于别的文件时，在后台新标签页显示结果，保留正在编辑的内容。
       if vim.api.nvim_win_get_buf(source_win) ~= source_buf then
+        if refresh then return end
         vim.cmd("tabnew")
         target_win = vim.api.nvim_get_current_win()
         reuse_win = target_win
       end
       local display_start = vim.uv.hrtime()
       local ok, display_err
-      local published, publish_err = pcall(vim.api.nvim_win_call, target_win, function()
+      local function publish()
+        if refresh then
+          ok, display_err = refresh({ sql = sql, url = connection.url, result = result })
+          return
+        end
         ok, display_err = open_exact_query(sql, connection.url, {
           source_path = vim.api.nvim_buf_get_name(source_buf),
           reuse_win = reuse_win,
           elapsed_ms = completed.elapsed_ms,
         }, result)
-      end)
+      end
+      -- 留在发起窗口时沿用 Grip 的正常分屏和焦点；跨页完成只更新来源页。
+      local foreground = target_win == previous_win and not reuse_win
+      local published, publish_err
+      if foreground then
+        published, publish_err = pcall(publish)
+      else
+        published, publish_err = pcall(vim.api.nvim_win_call, target_win, publish)
+      end
       if request.serial ~= query_serial then return end
-      if vim.api.nvim_win_is_valid(previous_win) then vim.api.nvim_set_current_win(previous_win) end
+      if not foreground and vim.api.nvim_win_is_valid(previous_win) then vim.api.nvim_set_current_win(previous_win) end
       last_query = completed
       last_query.display_ms = (vim.uv.hrtime() - display_start) / 1e6
       last_query.total_ms = (vim.uv.hrtime() - request.started) / 1e6
@@ -558,12 +576,20 @@ local function start_query(sql, connection, source_buf, source_win)
     end)
   request.handle = handle
   if not handle then
+    request.close()
     if pending_request == request then pending_request = nil end
     last_query = { status = "failed", elapsed_ms = (vim.uv.hrtime() - request.started) / 1e6 }
     vim.notify("SQL 执行失败：" .. tostring(start_err), vim.log.levels.ERROR)
     return
   end
-  vim.notify("SQL 已在后台执行；可用 :SQLCancel 取消", vim.log.levels.INFO)
+end
+
+function M.filter(sql, url, buf, win, refresh)
+  M.cancel_pending()
+  query_serial = query_serial + 1
+  require("config.sql-result-guard").cancel_active()
+  local session = require("dadbod-grip.view")._sessions[buf]
+  start_query(sql, { url = url }, buf, win, refresh, session and session.state.table_name)
 end
 
 function M.run(sql, force_script)
@@ -589,8 +615,9 @@ function M.run(sql, force_script)
     end
     vim.api.nvim_set_current_win(source_win)
     if require("config.sql-session").route(source_buf, connection, sql, force_script) then return end
-    if supports_async(sql, connection.url) then
-      start_query(sql, connection, source_buf, source_win)
+    local async, tbl = supports_async(sql, connection.url)
+    if async then
+      start_query(sql, connection, source_buf, source_win, nil, tbl or infer_editable_table(sql, "mysql"))
       return
     end
     local ok, err = open_exact_query(sql, connection.url, {

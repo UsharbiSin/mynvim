@@ -42,7 +42,9 @@
 
 `<Space>sr` 执行单条 MySQL `SELECT` 或查询型 `WITH` 时，后台取得凭据并启动客户端，按键处理立即返回。原 SQL 仍完整发送一次；结果收齐、解析并通过预算检查后，再交给 Grip 显示。发布过程使用本次已取得的结果，不重新执行主查询，也不执行自动 COUNT。
 
-等待期间可以继续编辑 SQL 或其他文件。正常完成后保留 SQL 编辑窗口，复用结果窗口或建立分屏。若原窗口已切换到别的文件，结果显示在新的后台标签页，原文件的内容及焦点保持不变。再次执行查询会取消尚未完成的旧请求；切换连接、关闭来源窗口或 buffer 后，旧结果不会覆盖当前内容。
+查询和 MySQL 结果列 `/` 筛选期间，来源页的加载框显示耗时。`tn` 新建标签页后可用 `tl` 返回查看进度。
+停留在发起窗口时，查询完成后保留 SQL 编辑窗口并聚焦结果分屏。在其他窗口或标签页时，结果更新到来源页，不打断当前操作。
+单表查询会并行读取主键和列信息，读取失败则沿用原插件的元数据查询。同一窗口、连接及表的查询可在 30 秒内复用已读取的主键及列信息，显式刷新仍会检查主键。若原窗口已切换到别的文件，结果显示在新的后台标签页，原文件的内容及焦点保持不变。再次执行查询会取消尚未完成的旧请求；切换连接、关闭来源窗口或 buffer 后，旧结果不会覆盖当前内容。
 
 MySQL 多语句脚本使用[独立会话](plugins/language/dadbod-grip.nvim.md#mysql-多语句脚本与事务)，多个结果集共用本次接收预算。脚本超限或取消时会断开连接。没有活动脚本会话时，单表 UPDATE 仍按原流程预览和确认。普通 SELECT 和已经验证的 CTE 继续按原有规则补齐编辑所需的表名、主键等元数据。
 
@@ -50,7 +52,7 @@ MySQL 多语句脚本使用[独立会话](plugins/language/dadbod-grip.nvim.md#m
 
 ### 查看查询阶段
 
-执行过后台查询后，`:SQLQueryInfo` 显示当前等待状态或最近一次完成、失败、取消的报告。报告中的耗时单位都是毫秒，不包含密码、连接 URL 或 SQL 正文。
+执行过异步查询或筛选后，`:SQLQueryInfo` 显示当前等待状态或最近一次完成、失败、取消的报告。报告中的耗时单位都是毫秒，不包含密码、连接 URL 或 SQL 正文。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -62,6 +64,7 @@ MySQL 多语句脚本使用[独立会话](plugins/language/dadbod-grip.nvim.md#m
 | `stream_elapsed_ms` | 接收器自身持续时间，不含前面的取密等准备时间 |
 | `parse_ms` | 把完整输出解析成结果数据所用时间 |
 | `elapsed_ms` | 取得凭据、客户端执行、接收与解析的总耗时 |
+| `schema_ms` | 并行查询主键和列信息的耗时，与主查询有重叠 |
 | `display_ms` | 结果交接、必要元数据查询和显示所用时间 |
 | `total_ms` | 从发起查询到显示完成的总耗时 |
 | `stats`、`rows` | 已接收的数据量，以及成功显示的数据行数 |
@@ -111,6 +114,8 @@ nvim --headless -u NONE -i NONE -l tests/sql-result-guard.lua
 nvim --headless -u NONE -i NONE -l tests/sql-query-async.lua
 nvim --headless -u NONE -i NONE -l tests/sql-runner-async.lua
 nvim --headless -u NONE -i NONE -l tests/sql-session.lua
+nvim --headless -u NONE -i NONE -l tests/sql-schema.lua
+nvim --headless -u NONE -i NONE -l tests/sql-grid-speed.lua
 ```
 
 这些套件不连接真实数据库。流测试只启动可控的合成客户端，覆盖边界、单字节分块、超长单行、取消、超时及迟到回调。集成测试加载真实 Grip，检查失败前不复制/渲染、旧结果和元数据保留、编辑/导入、本地排序、新旧查询竞争和结果引用释放。异步集成另检查完整的 1005 行结果、主 SQL 只执行一次、正常与后台结果窗口、取消后的迟到回调、历史耗时、多语句脚本分流和单条写操作的确认流程。

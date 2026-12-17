@@ -1,5 +1,7 @@
 local bufnr = vim.api.nvim_create_buf(false, true)
 vim.api.nvim_set_current_buf(bufnr)
+local cell_edits = 0
+vim.keymap.set("n", "i", function() cell_edits = cell_edits + 1 end, { buffer = bufnr })
 
 local session = {
   state = {
@@ -164,6 +166,9 @@ assert(
   vim.fn.maparg("d", "n", false, true).desc == "SQL：删除当前筛选条件或数据行",
   "result grid must make d context-sensitive for filters and rows"
 )
+local edit = assert(vim.fn.maparg("i", "n", false, true).callback)
+edit()
+assert(cell_edits == 1, "i outside filter lines must call Grip's original cell editor")
 assert(
   vim.fn.maparg("y", "n", false, true).desc == "SQL：表格内复制单元格，表格外使用原生复制",
   "normal y must fall back to native yank outside table data"
@@ -363,6 +368,25 @@ assert(vim.deep_equal(
   { "name", "id", "created_at" }
 ), "filter requery must preserve the manually reordered columns")
 
+-- Some clients return neither rows nor column headers for an empty result.
+local populated = session.state
+session.state = { columns = {}, rows = {}, readonly = true }
+vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { " ▾ " .. filtered.filters[1].clause })
+vim.api.nvim_win_set_cursor(0, { 1, 5 })
+local pending_edit
+vim.ui.input = function(opts, callback)
+  assert(opts.default == "LIKE '%Ali%'")
+  pending_edit = callback
+end
+edit()
+vim.ui.input = original_input
+assert(pending_edit, "i must work after a query returned no column headers")
+session.state = populated
+session.query_spec = vim.deepcopy(filtered)
+pending_edit("must not apply")
+assert(session.query_spec.filters[1].clause == [["name" LIKE '%Ali%']], "a stale prompt must not rewrite a new result")
+vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "data" })
+
 local joined_spec = {
   is_raw = true,
   base_sql = "SELECT * FROM people",
@@ -421,6 +445,45 @@ vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
   "hint",
 })
 vim.api.nvim_win_set_cursor(0, { 3, 0 })
+
+local before_edit = session.query_spec
+local edit_count = 0
+session.on_requery = function(_, spec)
+  edit_count = edit_count + 1
+  session.query_spec = spec
+  session.state = vim.deepcopy(session.state)
+end
+session.state.readonly = true
+local function edit_name(input)
+  vim.ui.input = function(opts, callback)
+    assert(opts.prompt == 'WHERE "name"  [OR] ', "edit must use the selected filter's column and join")
+    assert(opts.default == "LIKE '%Bob%'", "i must prefill the current condition")
+    callback(input)
+  end
+  edit()
+  vim.ui.input = original_input
+end
+edit_name(nil)
+edit_name("   ")
+edit_name("LIKE '%Bob%'")
+assert(edit_count == 0 and session.query_spec == before_edit, "cancelled, blank or unchanged edits must do nothing")
+local original_confirm = vim.fn.confirm
+local confirmed = false
+fake_data.has_changes = function() return true end
+vim.fn.confirm = function(_, _, default) confirmed = true; return default end
+edit_name("declined")
+fake_data.has_changes = function() return false end
+vim.fn.confirm = original_confirm
+assert(confirmed and edit_count == 0, "a filter edit must not discard staged changes without confirmation")
+edit_name("O'Reilly")
+assert(edit_count == 1 and cell_edits == 1, "i must edit a filter even on a read-only result")
+assert(#session.query_spec.filters == 2 and session.query_spec.page == 1, "edit must replace in place and reset paging")
+assert(vim.deep_equal(session.query_spec.filters[1], before_edit.filters[1]), "edit must preserve the other filters")
+assert(session.query_spec.filters[2].clause == [["name" LIKE '%O''Reilly%']] and session.query_spec.filters[2].join == "OR",
+  "edit must use the same text quoting as / and retain the join")
+assert(before_edit.filters[2].clause == [["name" LIKE '%Bob%']], "edit must not mutate the previous spec")
+session.state.readonly = false
+session.query_spec = before_edit
 
 local toggled_filter_spec
 session.on_requery = function(_, spec)

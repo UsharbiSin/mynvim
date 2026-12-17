@@ -744,6 +744,11 @@ local function install_query_join_support()
   local original_build_count_sql = query.build_count_sql
 
   query.build_sql = function(spec, opts)
+    -- 原 SQL 刷新、清除筛选时不能用上一次的返回行数截断新结果。
+    if spec and spec._sql_exact then
+      if #spec.filters == 0 and #spec.sorts == 0 then return spec.base_sql end
+      opts = vim.tbl_extend("force", {}, opts or {}, { paginate = false })
+    end
     if #((spec and spec.filters) or {}) == 0 then
       return original_build_sql(spec, opts)
     end
@@ -783,6 +788,7 @@ end
 
 local function filter_index_at_cursor(bufnr, session)
   local filters = session and session.query_spec and session.query_spec.filters or {}
+  if #filters == 0 or not vim.startswith(vim.api.nvim_get_current_line(), " ▾ ") then return nil end
   local start = filter_block_start(bufnr, filters)
   if not start then return nil end
   local row = vim.api.nvim_win_get_cursor(0)[1]
@@ -916,14 +922,18 @@ local function install_filter_join_render()
   local original_render = view.render
   view.render = function(bufnr, render_state)
     local session = view._sessions[bufnr]
+    if session and session.query_spec and session.query_spec._sql_exact and render_state then
+      session.total_rows = #render_state.rows
+      session.query_spec.page, session.query_spec.page_size = 1, math.max(1, session.total_rows)
+    end
     local sorts = session and session.query_spec and session.query_spec.sorts or {}
-    if render_state and #sorts > 0 and not render_state._sql_browser_order then
+    if render_state and #sorts > 0 and session.query_spec.is_raw and not render_state._sql_browser_order then
       local next_state = {}
       for key, value in pairs(render_state) do next_state[key] = value end
       next_state._sql_browser_order = sorted_result_order(next_state, sorts)
       render_state = next_state
     end
-    local result = original_render(bufnr, render_state)
+    local result = require("config.sql-grid-speed").render(original_render, bufnr, render_state)
     append_result_query(bufnr, view)
     annotate_filter_joins(bufnr, view)
     return result
@@ -1021,7 +1031,7 @@ local function confirm_discard_result_changes(session, action)
   ) == 1
 end
 
-local function requery_result(bufnr, view, spec)
+local function requery_result(bufnr, view, spec, prefetched)
   local current = view._sessions[bufnr]
   if not current or not current.on_requery then return false end
 
@@ -1029,7 +1039,7 @@ local function requery_result(bufnr, view, spec)
   local previous_spec = vim.deepcopy(current.query_spec)
   local previous_sql = current.query_sql
   local previous_total_rows = current.total_rows
-  current.on_requery(bufnr, spec)
+  current.on_requery(bufnr, spec, prefetched)
 
   local refreshed = view._sessions[bufnr]
   if not refreshed then return false end
@@ -1072,6 +1082,80 @@ end
 
 M._build_column_where_clause = build_column_where_clause
 
+local function requery_column_filter(bufnr, view, spec, index)
+  local current = view._sessions[bufnr]
+  local win = vim.api.nvim_get_current_buf() == bufnr and vim.api.nvim_get_current_win() or vim.fn.bufwinid(bufnr)
+  local cursor = index and win ~= -1 and vim.api.nvim_win_get_cursor(win)
+  local function refresh(prefetched)
+    -- 行数变化时跟随原条件；等待后台查询时已移走的光标不要拉回来。
+    local follow = cursor and valid_win(win) and vim.deep_equal(cursor, vim.api.nvim_win_get_cursor(win))
+    if not requery_result(bufnr, view, spec, prefetched) then return false end
+    if follow and valid_win(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+      local start = filter_block_start(bufnr, spec.filters)
+      if start then vim.api.nvim_win_set_cursor(win, { start + index - 1, cursor[2] }) end
+    end
+    return true
+  end
+
+  if current._sql_browser_requery_wrapped and (not spec.is_raw or spec._sql_exact)
+      and current.url and current.url:match("^mysql://")
+      and require("dadbod-grip.adapters")._nvim_sql_credentials then
+    local database_spec = vim.deepcopy(spec)
+    if spec.is_raw and current._sql_browser_local_sort then database_spec.sorts = {} end
+    local sql = require("dadbod-grip.query").build_sql(database_spec)
+    if win ~= -1 and require("config.sql-statements").is_single_mysql_query(sql) then
+      local state, url = current.state, current.url
+      require("config.sql-runner").filter(sql, url, bufnr, win, function(prefetched)
+        if view._sessions[bufnr] ~= current or current.state ~= state or current.url ~= url then
+          return false, "结果已更改，已丢弃旧筛选"
+        end
+        return refresh(prefetched), "筛选未更新，已保留原结果"
+      end)
+      return
+    end
+  end
+  refresh()
+end
+
+local function prompt_column_filter(bufnr, view, column, index)
+  local session = view._sessions[bufnr]
+  local original = session.query_spec
+  local filter = index and original.filters[index]
+  local quoted = require("dadbod-grip.sql").quote_ident(column)
+  local join_mode = result_filter_join_modes[bufnr] or "AND"
+  if filter then join_mode = filter.join == "OR" and "OR" or "AND" end
+  vim.ui.input({
+    prompt = ("WHERE %s  [%s] "):format(quoted, join_mode),
+    default = filter and filter.clause:sub(#quoted + 2) or nil,
+  }, function(condition)
+    local clause = build_column_where_clause(column, condition)
+    if not clause or (filter and clause == filter.clause) or not vim.api.nvim_buf_is_valid(bufnr) then return end
+
+    local current = view._sessions[bufnr]
+    if current ~= session or current.query_spec ~= original then return end
+
+    local spec
+    if filter then
+      if not confirm_discard_result_changes(current, "编辑筛选条件") then return end
+      spec = vim.deepcopy(original)
+      spec.filters[index].clause = clause
+      spec.page = 1
+    else
+      spec = require("dadbod-grip.query").add_filter(original, clause)
+      local filters = spec.filters
+      for i = 1, #filters - 1 do
+        if not filters[i].pinned then
+          filters[#filters].join = join_mode
+          break
+        end
+      end
+    end
+    -- 空结果可能连列头也没有，仍需能从条件行恢复原列。
+    spec.filters[index or #spec.filters]._sql_column = column
+    requery_column_filter(bufnr, view, spec, index)
+  end)
+end
+
 function M.filter_result_column()
   local bufnr = vim.api.nvim_get_current_buf()
   local view = require("dadbod-grip.view")
@@ -1090,30 +1174,39 @@ function M.filter_result_column()
   end
 
   if not confirm_discard_result_changes(session, "筛选") then return end
+  prompt_column_filter(bufnr, view, column)
+end
 
-  local quoted = require("dadbod-grip.sql").quote_ident(column)
-  local join_mode = result_filter_join_modes[bufnr] or "AND"
-  vim.ui.input({
-    prompt = ("WHERE %s  [%s] "):format(quoted, join_mode),
-  }, function(condition)
-    local clause = build_column_where_clause(column, condition)
-    if not clause or not vim.api.nvim_buf_is_valid(bufnr) then return end
+local function install_result_edit(bufnr, view)
+  -- 只接管条件行，其他位置沿用 Grip 原来的可编辑性判断和单元格编辑器。
+  local edit_cell
+  for _, map in ipairs(vim.api.nvim_buf_get_keymap(bufnr, "n")) do
+    if map.lhs == "i" then edit_cell = map.callback end
+  end
+  vim.keymap.set("n", "i", function()
+    local session = view._sessions[bufnr]
+    local index = filter_index_at_cursor(bufnr, session)
+    if not index then
+      if edit_cell then edit_cell() end
+      return
+    end
 
-    local current = view._sessions[bufnr]
-    if not current or not current.query_spec then return end
-
-    local spec = require("dadbod-grip.query").add_filter(current.query_spec, clause)
-    local filters = spec.filters or {}
-    local previous_user_filter = false
-    for index = 1, #filters - 1 do
-      if not filters[index].pinned then
-        previous_user_filter = true
-        break
+    local filter = session.query_spec.filters[index]
+    if filter.pinned then
+      vim.notify("固定筛选上下文不能编辑", vim.log.levels.INFO)
+      return
+    end
+    -- 也支持已存在的筛选。用实际列名匹配前缀，兼容列名中的空格、引号和中文。
+    local sql = require("dadbod-grip.sql")
+    local columns = filter._sql_column and { filter._sql_column } or session.state.columns
+    for _, column in ipairs(columns) do
+      if vim.startswith(filter.clause, sql.quote_ident(column) .. " ") then
+        prompt_column_filter(bufnr, view, column, index)
+        return
       end
     end
-    filters[#filters].join = previous_user_filter and join_mode or nil
-    requery_result(bufnr, view, spec)
-  end)
+    vim.notify("当前条件不是可编辑的列筛选", vim.log.levels.INFO)
+  end, { buffer = bufnr, silent = true, desc = "SQL：编辑当前筛选条件或单元格" })
 end
 
 function M.toggle_filter_join_mode()
@@ -1284,6 +1377,7 @@ function M.toggle_result_sort(stacked)
 end
 
 function M.setup()
+  require("config.sql-grid-speed").install()
   install_local_sort_support()
   install_query_join_support()
   install_filter_join_render()
@@ -1300,6 +1394,7 @@ function M.setup()
         wrap_result_requery(event.buf, view)
         if not result_cleanup_registered[event.buf] then
           result_cleanup_registered[event.buf] = true
+          install_result_edit(event.buf, view)
           vim.api.nvim_create_autocmd("BufWipeout", {
             buffer = event.buf,
             once = true,
