@@ -144,8 +144,13 @@ local function test()
   check(vim.fn.maparg("<Space>ar", "n") ~= "", "resume mapping must exist")
   check(vim.fn.maparg("<C-t>", "t") ~= "", "existing terminal escape must remain available")
   vim.cmd("checkhealth codex")
-  local health = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
-  check(health:find("Codex CLI 集成", 1, true) ~= nil, "checkhealth must discover the Codex module")
+  -- Neovim 0.13 的 checkhealth 异步填充报告。
+  local report = vim.api.nvim_get_current_buf()
+  local health
+  check(vim.wait(3000, function()
+    health = table.concat(vim.api.nvim_buf_get_lines(report, 0, -1, false), "\n")
+    return health:find("Codex CLI 集成", 1, true) ~= nil
+  end), "checkhealth must discover the Codex module")
   check(not health:find("ERROR", 1, true), "healthcheck must load successfully")
   codex.setup()
   check(#vim.api.nvim_get_autocmds({ group = "CodexRefresh" }) == 3, "setup must not duplicate autocmds")

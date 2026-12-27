@@ -92,6 +92,11 @@ vim.g.codex_cmd = { "C:/Tools/Codex/codex.exe" }
 4. 用已有 `<Space>ph`、`<Space>[h`、`<Space>]h` 检查修改块，或运行 `:Git diff` 查看
    项目差异，再决定是否提交。新文件可在 `:Git status` 中检查。
 
+如果自动重载过程报错，缓冲区可能仍是旧内容（[Neovim #43484](https://github.com/neovim/neovim/issues/43484)）。
+此时配置会拦截对原文件的写入，包括 `:w!`。如有本地修改，先用 `:w 其他文件名` 另存副本。
+排除报错后执行 `:edit!` 重新读取磁盘内容，再与副本比较。该命令会放弃尚未另存的修改。
+正常重载仍自动生效。可用 `nvim --headless -u NONE -i NONE -n -l tests/reload-guard.lua` 在临时文件上验证。
+
 会话工作目录取当前文件向上最近的 `.git` 根目录，兼容 Git worktree 的 `.git` 文件。
 没有 Git 根目录时使用文件所在目录；无名或特殊 buffer 则回退到 Neovim 当前目录。
 因此开启 `autochdir` 时，在同一个仓库的不同子目录间切换仍会复用同一会话。

@@ -159,6 +159,44 @@ function M.resume()
   return open(true)
 end
 
+-- neovim/neovim#43484：重载中途报错时 checktime 可能已记录新时间戳，
+-- 却把旧文本放回缓冲区。监听实际读入事件，覆盖内置 watcher 与 CodexRefresh。
+local function protect_reload()
+  local group = vim.api.nvim_create_augroup("MynvimReloadGuard", { clear = true })
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost", "BufNewFile" }, {
+    group = group,
+    callback = function(ev)
+      vim.b[ev.buf].mynvim_file_loaded = true
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufReadPre", {
+    group = group,
+    callback = function(ev)
+      local b = vim.b[ev.buf]
+      if not b.mynvim_file_loaded or b.mynvim_write_guard or vim.bo[ev.buf].buftype ~= "" then return end
+      -- BufWritePre 报错并不能中止所有写入（如 :silent! w）。仅接管原文件的写入，
+      -- 以便 :w 其他路径 仍能保存本地修改。保护持续到本次重载成功或卸载缓冲区。
+      local path = ev.match
+      if vim.fn.has("win32") == 1 then path = path:gsub("\\", "/") end
+      b.mynvim_write_guard = vim.api.nvim_create_autocmd({ "BufWriteCmd", "FileWriteCmd" }, {
+        pattern = vim.fn.escape(path, [[\*?[]{},]]),
+        command = [[throw '文件重载未完成，已阻止覆盖。请先另存本地修改，排除报错后使用 :edit! 重新读取。']],
+      })
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "FileChangedShellPost", "BufUnload", "BufWipeout" }, {
+    group = group,
+    callback = function(ev)
+      local b = vim.b[ev.buf]
+      if b.mynvim_write_guard then
+        vim.api.nvim_del_autocmd(b.mynvim_write_guard)
+        b.mynvim_write_guard = nil
+      end
+      if ev.event ~= "FileChangedShellPost" then b.mynvim_file_loaded = nil end
+    end,
+  })
+end
+
 -- Codex 在磁盘上修改文件；返回编辑器时仅刷新没有未保存编辑的文件。
 function M.refresh()
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -170,13 +208,17 @@ function M.refresh()
         autoread = vim.go.autoread
       end
       if bo.buftype == "" and autoread and not bo.modified and vim.api.nvim_buf_get_name(buf) ~= "" then
-        vim.cmd("checktime " .. buf)
+        local ok, err = pcall(vim.cmd.checktime, buf)
+        if not ok then
+          notify(("刷新缓冲区 %d 失败：%s"):format(buf, err), vim.log.levels.ERROR)
+        end
       end
     end
   end
 end
 
 function M.setup()
+  protect_reload()
   vim.opt.autoread = true
   vim.api.nvim_create_user_command("Codex", M.toggle, { desc = "开关当前项目的 Codex 终端" })
   vim.api.nvim_create_user_command("CodexResume", M.resume, { desc = "恢复当前项目的 Codex 历史会话" })
