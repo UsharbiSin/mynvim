@@ -1,4 +1,5 @@
 local lint = require("lint")
+local policy = require("config.sqlfluff")
 
 -- 将 SQL 文件类型关联到 sqlfluff
 lint.linters_by_ft = {
@@ -8,13 +9,7 @@ lint.linters_by_ft = {
 
 -- 全局指定 MySQL 方言
 local sqlfluff = lint.linters.sqlfluff
-sqlfluff.args = {
-  "lint",
-  "--format=json",
-  "--dialect=mysql",
-  "--exclude-rules=CP02,RF05,ST06",
-  "-"
-}
+sqlfluff.args = policy.args("lint")
 sqlfluff.env = vim.fn.environ()
 sqlfluff.env.PYTHONUTF8 = "1"
 sqlfluff.env.PYTHONIOENCODING = "utf-8"
@@ -23,6 +18,8 @@ sqlfluff.env.PYTHONIOENCODING = "utf-8"
 -- 保留该检查，但将提示精确放到 SELECT 列表中的通配符上。
 local sqlfluff_parser = sqlfluff.parser
 sqlfluff.parser = function(output, bufnr)
+  -- 忽略在缓冲区被暂停前已启动的检查结果。
+  if bufnr and vim.api.nvim_buf_is_loaded(bufnr) and not policy.allowed(bufnr) then return {} end
   local diagnostics = sqlfluff_parser(output, bufnr)
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then return diagnostics end
 
@@ -60,12 +57,21 @@ sqlfluff.parser = function(output, bufnr)
   return diagnostics
 end
 
--- 设置自动触发语法检查的时机
+-- 自动与手动入口都在启动进程前检查实际传递给 nvim-lint 的缓冲区。
+local function check()
+  lint.try_lint(nil, {
+    filter = function(linter)
+      if linter.name ~= "sqlfluff" or policy.allowed(0) then return true end
+      vim.diagnostic.reset(lint.get_namespace("sqlfluff"), 0)
+      return false
+    end,
+  })
+end
+
 local lint_augroup = vim.api.nvim_create_augroup("lint", { clear = true })
 vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost", "InsertLeave" }, {
   group = lint_augroup,
-  callback = function()
-    -- 异步调用 sqlfluff，并将结果转化为编辑器的红色/黄色波浪线诊断
-    lint.try_lint()
-  end,
+  callback = check,
 })
+
+return { check = check }

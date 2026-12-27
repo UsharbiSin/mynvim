@@ -11,7 +11,7 @@
 调用参数为：
 
 ```text
-sqlfluff lint --format=json --dialect=mysql --exclude-rules=CP02,RF05,ST06 -
+sqlfluff lint --dialect=mysql --templater=raw --library-path=none --ignore-local-config --format=json --exclude-rules=CP02,RF05,ST06 -
 ```
 
 SQL 内容经标准输入传递，方言固定为 MySQL。进入缓冲区、保存后、退出插入模式分别通过 `BufEnter`、`BufWritePost`、`InsertLeave` 自动触发；结果转为 Neovim 诊断。
@@ -32,7 +32,7 @@ SQLFluff 4.3.0 尚不能解析 MySQL `SHOW [FULL] PROCESSLIST`；仅当整个缓
 打开 .sql 文件后检查 `:set filetype?`，输入带格式/语法问题的 MySQL 查询，离开插入模式，查看符号和下划线。可用以下命令手动检查与查看诊断：
 
 ```vim
-:lua require("lint").try_lint()
+:lua require("config.nvim-lint").check()
 :lua vim.diagnostic.open_float()
 :lua vim.diagnostic.setqflist()
 ```
@@ -41,6 +41,9 @@ SQLFluff 4.3.0 尚不能解析 MySQL `SHOW [FULL] PROCESSLIST`；仅当整个缓
 
 ## 方言、格式化与排错
 
-它只诊断，不修复；[Conform](conform.nvim.md) 可由 `空格 fm` 手动执行 SQLFluff 格式化。两个插件的参数是分别配置的，lint 的 MySQL 方言不会传给 formatter。PostgreSQL、SQLite 项目需调整这里的参数以及项目 `.sqlfluff`。
+检查和 [Conform 格式化](conform.nvim.md) 共用 [SQLFluff 参数](../../../lua/config/sqlfluff.lua)。
+上面的手动检查和自动检查都会跳过含 SQLFluff 内嵌配置指令的缓冲区，并清除该检查器的旧提示。
+移除指令后，退出插入模式或保存即可恢复。直接调用上游 `lint.try_lint()` 会绕过启动前检查。
+普通 SQL 仍保留 `AL05`、`ST04`、`CV06`、`CV10`、`ST02`、`ST05`、`RF06` 的诊断。
 
 若没有诊断，确认 sqlfluff 的 PATH 和 filetype，检查 `:messages`。如果产生重复消息，检查用户额外启用的 SQL LSP 检查器；本项目已经关闭 sqls 自身诊断。Windows 实机已确认配置可加载且能解析到 sqlfluff。[上游使用说明](https://github.com/mfussenegger/nvim-lint)

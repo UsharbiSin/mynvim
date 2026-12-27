@@ -1,9 +1,13 @@
 local conform = require("conform")
+local sqlfluff = require("config.sqlfluff")
 
 conform.setup({
   formatters = {
     sqlfluff = {
-      args = { "fix", "--dialect=mysql", "--exclude-rules=CP02,RF05,ST06", "-" },
+      args = sqlfluff.args("fix"),
+      condition = function(_, ctx)
+        return sqlfluff.allowed(ctx.buf)
+      end,
       env = {
         PYTHONUTF8 = "1",
         PYTHONIOENCODING = "utf-8",
@@ -17,6 +21,7 @@ conform.setup({
 
     -- 数据库查询排版
     sql = { "sqlfluff" },
+    mysql = { "sqlfluff" },
 
     -- 前端与通用数据格式 (JSON, Markdown等)
     javascript = { "prettier" },
