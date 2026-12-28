@@ -111,10 +111,12 @@ return {
       {
         "<leader>fm",
         function()
-          local is_sql = vim.tbl_contains({ "sql", "mysql" }, vim.bo.filetype)
+          if vim.tbl_contains({ "sql", "mysql" }, vim.bo.filetype) then
+            return require("config.sqlfluff").format(vim.api.nvim_get_current_buf())
+          end
           require("conform").format({
-            lsp_format = is_sql and "never" or "fallback",
-            async = is_sql,
+            lsp_format = "fallback",
+            async = false,
             timeout_ms = 3000,
           })
         end,

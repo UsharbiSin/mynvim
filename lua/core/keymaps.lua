@@ -95,6 +95,12 @@ vim.api.nvim_create_autocmd('FileType', {
       map(mode, lhs, rhs, { buffer = event.buf, silent = true, desc = desc })
     end
 
+    sql_map('n', '<leader>fr', function()
+      require('config.sql-refactor').preview()
+    end, 'SQL：预览全文重构')
+    -- 先退出可视模式，让 '< 和 '> 指向本次选区。
+    sql_map('x', '<leader>fr', ":<C-u>lua require('config.sql-refactor').preview(true)<CR>",
+      'SQL：预览选中行重构')
     sql_map('n', '<LEADER>swc', '<cmd>SqlsSwitchConnection<CR>', 'SQL：切换连接')
     sql_map('n', '<LEADER>swd', '<cmd>SqlsSwitchDatabase<CR>', 'SQL：切换数据库')
     sql_map('n', '<LEADER>ssc', '<cmd>SqlsShowConnections<CR>', 'SQL：显示连接列表')

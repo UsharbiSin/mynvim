@@ -4,7 +4,8 @@ local sqlfluff = require("config.sqlfluff")
 conform.setup({
   formatters = {
     sqlfluff = {
-      args = sqlfluff.args("fix"),
+      command = sqlfluff.command,
+      args = sqlfluff.args("format"),
       condition = function(_, ctx)
         return sqlfluff.allowed(ctx.buf)
       end,
