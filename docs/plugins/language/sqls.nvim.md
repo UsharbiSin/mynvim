@@ -61,7 +61,8 @@ Windows 专项测试会确认 SQLS 无数据库连接时能附着、第二条命
 ## 诊断与平台说明
 
 项目关闭 sqls 的 publishDiagnostics 和格式化能力，诊断交给 [nvim-lint](nvim-lint.md)；
-`空格 lf` 与 `空格 fm` 都使用 [Conform](conform.nvim.md) 的 SQLFluff 格式化。SQL 补全和
+`空格 lf` 与 `空格 fm` 都通过 [Conform](conform.nvim.md) 只做 SQL 排版。
+`空格 fr` 独立预览重构，按 `y` 确认后才修改原文，无需 sqls 附着。SQL 补全和
 表结构信息仍需要有效连接。
 
 Windows 11 已验证无连接时附着、系统凭据运行时配置和实际数据库列表查询；Arch 钥匙环会话尚未实机验证。无候选时先区分 SQL 服务器进程未启动、环境变量缺失、连接网络不可达、账号权限不足与插件命令未注册；不要输出整个 DSN 排错，以免把密码写入日志。

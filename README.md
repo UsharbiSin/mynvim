@@ -177,8 +177,9 @@ LSP 按键只在语言服务器成功附着后存在。
 | `<Space>rn` / `<Space>ca` | 重命名 / 代码操作 |
 | `[g` / `]g` | 上一处 / 下一处诊断 |
 | `[f` / `]f` | 当前文档符号的起点 / 终点 |
-| `<Space>lf` | 普通模式用 LSP 格式化全文；可视模式用 LSP 格式化选中范围 |
-| `<Space>fm` | Conform 格式化当前文件或选择区 |
+| `<Space>lf` | LSP 格式化全文或选区。SQL 缓冲区改用与 `<Space>fm` 相同的排版规则 |
+| `<Space>fm` | Conform 格式化当前文件或选区。SQL 只调整布局和关键字大小写 |
+| `<Space>fr` | SQL 重构预览。按 `y` 应用，`q` / `Esc` 取消，应用后按 `u` 撤销 |
 | `<Space>db` / `<Space>dB` | 普通断点 / 条件断点 |
 | `F2` / `F3` / `F4` / `F5` | 继续、步入、步过、步出 |
 | `F6` / `F7` | 重新开始、终止调试 |
@@ -245,7 +246,8 @@ LSP 按键只在语言服务器成功附着后存在。
 | 语言服务 | Neovim LSP + nvim-lspconfig | 跳转、悬浮、诊断、重命名 |
 | 文档翻译 | LspProxy（可选） | 翻译悬浮、补全、签名和诊断中的英文说明 |
 | 补全 | nvim-cmp + cmp-buffer/path/nvim-lsp | 显示和选择候选 |
-| 格式化 | Neovim LSP / conform.nvim | `<Space>lf` 调用 LSP；`<Space>fm` 手动调用外部格式化器 |
+| 格式化 | Neovim LSP / conform.nvim | SQL 的 `<Space>lf` 和 `<Space>fm` 都只排版，其他语言分别使用 LSP 和外部格式化器 |
+| SQL 重构 | SQLFluff | `<Space>fr` 异步生成只读差异，确认后修改缓冲区 |
 | 独立检查 | nvim-lint | SQL 保存、进入 buffer、退出插入时运行 sqlfluff |
 | 语法树 | nvim-treesitter | 结构化高亮，并服务 Markdown 与调试显示 |
 
@@ -298,6 +300,11 @@ Windows 专项测试会同时检查命令存在、快捷键范围和 SQLS 格式
 需要像数据库管理软件一样浏览并编辑表数据时，按 `<Space>sg` 打开 Dadbod Grip。单元格修改会
 先暂存，可审核生成的 SQL 后再用一个事务提交。MySQL 模式要求系统能够找到 `mysql`（Windows 下为 `mysql.exe`），
 安装和操作步骤见 [dadbod-grip.nvim](docs/plugins/language/dadbod-grip.nvim.md)。
+
+用 `<Space>fm` 整理 SQL 排版。需要简化 CASE、清理别名或把合适的 JOIN 子查询改写为 CTE 时，
+按 `<Space>fr`，用 `[c` / `]c` 查看各处差异。按 `y` 应用整份预览，按 `q`、`n` 或 `Esc` 放弃。
+普通模式处理全文，可视模式按选中行处理，建议选完整语句。重构不会保存文件或执行查询。
+详见 [SQL 排版与重构](docs/plugins/language/conform.nvim.md)。
 
 在 SQL 文件中按 `<Space>sc` 选择连接，按 `<Space>sr` 执行全文或选中行。MySQL 多语句脚本在当前文件的独立会话中执行，
 用 `Tab` 和 `Shift-Tab` 切换结果集，用 `:GripCommit` 提交或 `:GripRollback` 回滚，最后用 `:GripClose` 断开。
