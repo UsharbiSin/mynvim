@@ -109,23 +109,7 @@ end
 
 local function format_with_lsp(bufnr, range)
   if vim.tbl_contains({ "sql", "mysql" }, vim.bo[bufnr].filetype) then
-    local conform_range
-    if range then
-      local first = vim.fn.getpos("'<")
-      local last = vim.fn.getpos("'>")
-      local end_line = vim.api.nvim_buf_get_lines(bufnr, last[2] - 1, last[2], true)[1] or ""
-      conform_range = {
-        start = { first[2], first[3] - 1 },
-        ["end"] = { last[2], #end_line },
-      }
-    end
-    require("conform").format({
-      bufnr = bufnr,
-      async = true,
-      lsp_format = "never",
-      range = conform_range,
-    })
-    return
+    return require("config.sqlfluff").format(bufnr)
   end
 
   local method = range

@@ -1,13 +1,37 @@
--- MySQL 编辑器入口共用的 SQLFluff 参数。诊断可以指出问题，格式化只做安全的改写。
+-- lint、排版和重构共用 MySQL 输入设置，两个写入入口各自明确列出允许执行的规则。
 local M = {}
-local excluded = "CP02,RF05,ST06"
--- SQLFluff 4.6.1 及部分旧版：#9578、#9580、#9579、#9628、#9485、#9572。
--- 等发行版包含补丁并通过 tests/sql-format.lua 后，逐条恢复。
-local fix_only = "CV06,CV10,ST02,AL05,ST04,ST05,RF06"
+local layout = "LT01,LT02,LT03,LT04,LT05,LT06,LT07,LT08,LT09,LT10,LT11,LT12,LT13,LT14,LT15,CP01"
 
-function M.args(action)
+-- Windows 上 Mason 的 .cmd 不是原生可执行文件。两个入口共用同一份 SQLFluff。
+function M.command()
+  local exe = vim.fn.exepath("sqlfluff")
+  if vim.fn.has("win32") == 1 and exe:lower():match("%.cmd$") then
+    local root = vim.fs.dirname(vim.fs.dirname(exe))
+    local native = vim.fs.joinpath(root, "packages", "sqlfluff", "venv", "Scripts", "sqlfluff.exe")
+    if vim.fn.executable(native) == 1 then return native end
+    return vim.fn.exepath("sqlfluff.exe")
+  end
+  return exe
+end
+
+local function refactor_rules(sql)
+  local rules = "AL01,AL02,AL09,AM03,AM05,ST01"
+  -- 4.6.1 的别名和 CASE 改写可能吞掉注释后的 SQL（#9579、#9628）。
+  -- 即使标记出现在字符串里，也宁可少给建议。下面的规则仅生成手动预览。
+  if sql:find("--", 1, true) or sql:find("#", 1, true) or sql:find("/*", 1, true) then
+    return rules
+  end
+  rules = rules .. ",AL05,ST02,ST04"
+  -- #9485：跳过可能带有派生表列名列表的语句，如 (...) AS s(x, w)。
+  if not sql:find("%)[^();]-%(") then
+    rules = rules .. ",ST05"
+  end
+  return rules
+end
+
+function M.args(action, sql)
   local args = {
-    action,
+    action == "lint" and "lint" or "fix",
     "--dialect=mysql",
     "--templater=raw",
     "--library-path=none",
@@ -15,9 +39,13 @@ function M.args(action)
   }
   if action == "lint" then
     table.insert(args, "--format=json")
+    table.insert(args, "--exclude-rules=CP02,RF05,ST06")
+  elseif action == "format" then
+    table.insert(args, "--rules=" .. layout)
+  else
+    assert(action == "refactor" and sql, "expected SQL for refactoring")
+    table.insert(args, "--rules=" .. refactor_rules(sql))
   end
-  local rules = action == "fix" and excluded .. "," .. fix_only or excluded
-  table.insert(args, "--exclude-rules=" .. rules)
   table.insert(args, "-")
   return args
 end
@@ -39,13 +67,26 @@ function M.allowed(buf)
       end
     end
     if blocked and not state.sqlfluff_blocked then
-      vim.notify("检测到内嵌 SQLFluff 配置，已暂停此缓冲区的检查和格式化。移除指令后恢复。",
+      vim.notify("检测到内嵌 SQLFluff 配置，已暂停此缓冲区的检查、排版和重构。移除指令后恢复。",
         vim.log.levels.WARN)
     end
     state.sqlfluff_blocked = blocked
     state.sqlfluff_checked_tick = tick
   end
   return not state.sqlfluff_blocked
+end
+
+-- 两个排版快捷键均从当前可视模式取范围，避免读取上一次选择的 '< 和 '>。
+function M.format(buf)
+  local opts = { bufnr = buf, async = true, lsp_format = "never" }
+  local mode = vim.fn.mode()
+  if mode == "v" or mode == "V" or mode == "\22" then
+    local a, b = vim.fn.line("v"), vim.fn.line(".")
+    local first, last = math.min(a, b), math.max(a, b)
+    local line = vim.api.nvim_buf_get_lines(buf, last - 1, last, true)[1]
+    opts.range = { start = { first, 0 }, ["end"] = { last, #line } }
+  end
+  require("conform").format(opts)
 end
 
 return M
